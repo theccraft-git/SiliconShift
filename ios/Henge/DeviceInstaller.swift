@@ -167,6 +167,14 @@ final class DeviceInstaller: ObservableObject {
         }
     }
 
+    /// Start over: drop the restore state and go back to the chooser, so the next install is a new setup.
+    func newSetup() {
+        saveResume(nil)
+        phase = .idle
+        stage = 0
+        stepProgress = 0
+    }
+
     private func run(_ kind: GuestKind, _ pairing: VPhoneFirmwarePairing, name: String, cpus: Int) async throws -> VirtualMac {
         guard let resources = Self.resources else { throw message("This build has no vphone resources (scripts/package_ipa.sh copies them).") }
         guard JITBootstrap.ready else { throw message("Turn on JIT first: the restore runs the device's own restore system.") }

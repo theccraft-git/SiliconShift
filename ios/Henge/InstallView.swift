@@ -344,6 +344,20 @@ struct InstallView: View {
             Text(text).font(.system(size: 15))
             Text("Quit SiliconShift (swipe it away) and open it again before trying again: only one device can start per launch.")
                 .font(.system(size: 13)).foregroundStyle(Desk.dim)
+            if Installer.haveImage(release) || Installer.partSize(release) != nil {
+                Button("Continue with install") {
+                    installer.start(release, name: name.isEmpty ? "Mac" : name, ramMB: ramGB * 1024, cpus: cpus, keepImage: !deleteAfter)
+                }
+                .buttonStyle(DeskButtonStyle()).padding(.top, 6)
+                Text("The \(release.name) download is kept, so this skips the download and runs the install again.")
+                    .font(.system(size: 13)).foregroundStyle(Desk.dim)
+            }
+            Button("New setup") {
+                Installer.deleteImage(release)
+                refresh += 1
+                installer.reset()
+            }
+            .buttonStyle(DeskButtonStyle()).padding(.top, 6)
             Button("Back") { installer.reset() }.buttonStyle(DeskButtonStyle()).padding(.top, 6)
         }
         .padding(18)
@@ -468,6 +482,7 @@ private struct DeviceProgressView: View {
                         Text("The restored device is kept: no new download or restore.")
                             .font(.system(size: 13)).foregroundStyle(Desk.dim)
                     }
+                    Button("New setup") { installer.newSetup() }.buttonStyle(DeskButtonStyle()).padding(.top, 6)
                     Button("Back") { installer.reset() }.buttonStyle(DeskButtonStyle()).padding(.top, 6)
                 }
                 .padding(18).deskCard(radius: 30).padding(.top, 8)
