@@ -353,8 +353,6 @@ struct InstallView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("It did not work").font(.system(size: 22, weight: .bold))
             Text(text).font(.system(size: 15))
-            Text("Quit SiliconShift (swipe it away) and open it again before trying again: only one device can start per launch.")
-                .font(.system(size: 13)).foregroundStyle(Desk.dim)
             if Installer.haveImage(release) || Installer.partSize(release) != nil {
                 Button("Continue with install") {
                     installer.start(release, name: name.isEmpty ? "Mac" : name, ramMB: ramGB * 1024, cpus: cpus, keepImage: !deleteAfter)
@@ -488,10 +486,6 @@ private struct DeviceProgressView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("It did not work").font(.system(size: 22, weight: .bold))
                     Text(text).font(.system(size: 15))
-                    if installer.stage >= 2 {
-                        Text("Quit SiliconShift (swipe it away) and open it again before trying again: only one device can start per launch.")
-                            .font(.system(size: 13)).foregroundStyle(Desk.dim)
-                    }
                     if installer.resumable != nil {
                         Button("Retry the last steps") { installer.resume() }.buttonStyle(DeskButtonStyle()).padding(.top, 6)
                         Text("The restored device is kept: no new download or restore.")

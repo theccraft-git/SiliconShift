@@ -132,9 +132,13 @@ final class Installer: NSObject, ObservableObject {
                 try await install(mac, ipsw: ipsw, cpus: cpus)
                 if !keepImage { try? FileManager.default.removeItem(at: ipsw) }
                 HengeLog.log("install", "\(name): installed \(release.name)")
-                phase = .done("\(release.name) is installed on \(name). Quit SiliconShift (swipe it away) and open it again, then tap Start.")
+                phase = .done("\(release.name) is installed on \(name). Find it in Devices; Start opens it.")
             } catch {
                 HengeLog.log("install", "failed: \(error.localizedDescription)")
+                // A failed restore can leave the installer machine running (the tools can fail without the
+                // guest stopping). Stop it, so "Continue with install" can start in this launch.
+                if henge_vm_state() == 1 { henge_vm_stop() }
+                for _ in 0..<40 where henge_vm_state() == 1 { try? await Task.sleep(nanoseconds: 250_000_000) }
                 // A half-installed Mac is no use, and its disk can be many gigabytes. The download stays.
                 if let made, henge_vm_state() != 1 { try? FileManager.default.removeItem(at: made.directory) }
                 phase = .failed(error.localizedDescription)

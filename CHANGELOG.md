@@ -19,6 +19,11 @@ Every change keeps its original author in the git history.
   engine now ends a finished installer session (vphone's GPU-driver recovery) and starts the real restore
   in the same launch, instead of demanding the app be closed and opened again.
 
+### Installing a Mac (SiliconShift)
+- A failed restore stops its installer machine instead of leaving it running, so "Continue with install"
+  runs in the same launch as the failure, and a Mac installed in this launch can be started right away
+  instead of after closing and opening the app.
+
 ### The screen is a Magic Trackpad 2
 - The session's trackpad is no longer a relative mouse: the engine presents it to the Mac as
   a Magic Trackpad 2 (Apple's vendor multitouch format) on the xHCI USB bus, so the guest's
