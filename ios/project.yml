@@ -124,6 +124,8 @@ targets:
       # vphone-cli's firmware patchers and installer (third_party/vphone-patcher): devices other than a Mac.
       - package: VPhonePatcher
         product: VPhoneInstaller
+      - package: VPhonePatcher
+        product: FirmwarePatcher
       # Built-in StikJIT's debugger process. Embedded into PlugIns/.
       - target: HengeJITHelper
     preBuildScripts:

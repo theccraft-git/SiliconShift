@@ -2,6 +2,7 @@ import System
 import AppleArchive
 import UIKit
 import Foundation
+import FirmwarePatcher
 import VPhoneCoreKit
 import VPhoneInstaller
 
@@ -375,11 +376,21 @@ final class DeviceInstaller: ObservableObject {
             try? FileManager.default.removeItem(at: vm.appendingPathComponent("Disk.img"))
             try? FileManager.default.removeItem(at: vm.appendingPathComponent("restore-work", isDirectory: true))
             let tree = try await off { try FirmwarePipelineLocator.restoreTree(vm) }
+            let retainedImages: Set<URL>
+            if kind.sealsAfterRestore {
+                retainedImages = []
+            } else {
+                retainedImages = try await off { try Self.requiredRestoreImages(in: tree) }
+            }
             try await restore(vm: vm, tree: tree, mac: mac, cpus: cpus)
-            // The OS image was only the restore's: its gigabytes go before the system is written.
+            // Drop the restore-only OS image, but keep the Cryptexes and any OTA
+            // update image that the CFW installer still needs.
             for file in (try? FileManager.default.contentsOfDirectory(at: tree, includingPropertiesForKeys: nil)) ?? []
             where file.pathExtension == "aea" || file.pathExtension == "dmg" {
-                if (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) ?? 0 > 1 << 30 { try? FileManager.default.removeItem(at: file) }
+                if retainedImages.contains(file.standardizedFileURL) { continue }
+                if (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) ?? 0 > 1 << 30 {
+                    try? FileManager.default.removeItem(at: file)
+                }
             }
             record.stage = 3
             saveInterrupted(record)
@@ -396,6 +407,28 @@ final class DeviceInstaller: ObservableObject {
         let cache = root.appendingPathComponent("ipsws", isDirectory: true)
         for partial in (try? FileManager.default.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil)) ?? []
         where partial.pathExtension == "partial" { try? FileManager.default.removeItem(at: partial) }
+    }
+
+    private nonisolated static func requiredRestoreImages(in tree: URL) throws -> Set<URL> {
+        let manifestURL = tree.appendingPathComponent("iPhone-BuildManifest.plist")
+        var paths = Set<String>()
+        if case let .cryptex(images) = try CustomFirmwareDaemons.filesystemLayout(buildManifest: manifestURL) {
+            paths.formUnion([images.systemOS, images.appOS])
+        }
+
+        let data = try Data(contentsOf: manifestURL, options: .mappedIfSafe)
+        guard let manifest = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let identities = manifest["BuildIdentities"] as? [[String: Any]] else {
+            throw CustomFirmwareDaemons.DaemonError.invalidPlist(manifestURL.path)
+        }
+        for identity in identities
+        where (identity["Info"] as? [String: Any])?["RestoreBehavior"] as? String == "Update" {
+            let os = (identity["Manifest"] as? [String: Any])?["OS"] as? [String: Any]
+            if let path = (os?["Info"] as? [String: Any])?["Path"] as? String {
+                paths.insert(path)
+            }
+        }
+        return Set(paths.map { tree.appendingPathComponent($0).standardizedFileURL })
     }
 
     /// vphone's installer's leftover work folders (each can hold a clone of a disk image).
