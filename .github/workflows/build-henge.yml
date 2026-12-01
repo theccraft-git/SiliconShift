@@ -104,8 +104,8 @@ jobs:
       - name: Upload Henge.ipa
         uses: actions/upload-artifact@v4
         with:
-          name: Monolith-ipa-${{ github.sha }}
-          path: /Users/runner/Desktop/Monolith.ipa
+          name: SiliconShift-ipa-${{ github.sha }}
+          path: /Users/runner/Desktop/SiliconShift.ipa
           if-no-files-found: error
 
       - name: Package Henge.tipa
@@ -115,6 +115,6 @@ jobs:
       - name: Upload Henge.tipa
         uses: actions/upload-artifact@v4
         with:
-          name: Monolith-tipa-${{ github.sha }}
-          path: /Users/runner/Desktop/Monolith.tipa
+          name: SiliconShift-tipa-${{ github.sha }}
+          path: /Users/runner/Desktop/SiliconShift.tipa
           if-no-files-found: error
