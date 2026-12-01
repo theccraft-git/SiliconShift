@@ -36,6 +36,17 @@ struct InstallView: View {
                                     .font(.system(size: 14)).foregroundStyle(Desk.dim)
                                 Button("Retry the last steps") { devices.resume() }.buttonStyle(DeskButtonStyle(enabled: jitReady))
                                     .disabled(!jitReady).padding(.top, 4)
+                                Button("Start over") { devices.newSetup() }.buttonStyle(DeskButtonStyle()).padding(.top, 4)
+                            }
+                            .padding(18).frame(maxWidth: .infinity, alignment: .leading).deskCard(radius: 30).padding(.bottom, 14)
+                        }
+                        if let p = devices.interrupted, devices.resumable == nil, !installer.busy {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("\(p.name) is not finished").font(.system(size: 18, weight: .bold))
+                                Text(p.kept).font(.system(size: 14)).foregroundStyle(Desk.dim)
+                                Button("Continue with install") { devices.continueInstall() }.buttonStyle(DeskButtonStyle(enabled: jitReady))
+                                    .disabled(!jitReady).padding(.top, 4)
+                                Button("Start over") { devices.newSetup() }.buttonStyle(DeskButtonStyle()).padding(.top, 4)
                             }
                             .padding(18).frame(maxWidth: .infinity, alignment: .leading).deskCard(radius: 30).padding(.bottom, 14)
                         }
@@ -477,10 +488,17 @@ private struct DeviceProgressView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("It did not work").font(.system(size: 22, weight: .bold))
                     Text(text).font(.system(size: 15))
+                    if installer.stage >= 2 {
+                        Text("Quit SiliconShift (swipe it away) and open it again before trying again: only one device can start per launch.")
+                            .font(.system(size: 13)).foregroundStyle(Desk.dim)
+                    }
                     if installer.resumable != nil {
                         Button("Retry the last steps") { installer.resume() }.buttonStyle(DeskButtonStyle()).padding(.top, 6)
                         Text("The restored device is kept: no new download or restore.")
                             .font(.system(size: 13)).foregroundStyle(Desk.dim)
+                    } else if let p = installer.interrupted {
+                        Button("Continue with install") { installer.continueInstall() }.buttonStyle(DeskButtonStyle()).padding(.top, 6)
+                        Text(p.kept).font(.system(size: 13)).foregroundStyle(Desk.dim)
                     }
                     Button("New setup") { installer.newSetup() }.buttonStyle(DeskButtonStyle()).padding(.top, 6)
                     Button("Back") { installer.reset() }.buttonStyle(DeskButtonStyle()).padding(.top, 6)

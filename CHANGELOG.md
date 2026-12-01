@@ -9,6 +9,9 @@ Every change keeps its original author in the git history.
 ### iPhone guest (SiliconShift)
 - Install > iPhone downloads an iPhone 16 IPSW and the cloudOS boot chain, patches them with vphone's
   `standard` preset and restores them in Monolith, the same pipeline HomePod mini and HomeView already use.
+- A failed install, or the app being closed during one, keeps what it had: "Continue with install" picks
+  up at the first step that did not finish (downloaded firmware, patched boot chain or restored disk are
+  reused), and "Start over" removes the unfinished machine and its half downloads.
 - The session shows that panel as a touch screen (edge swipes for Control Center and the home indicator)
   with Home, side and volume buttons. Half resolution keeps the phone's 460 ppi. Apple Watch, Apple TV
   and iPadOS are unchanged and still not installed in the app.

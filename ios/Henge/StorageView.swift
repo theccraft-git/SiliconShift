@@ -87,6 +87,7 @@ struct StorageView: View {
         }
         HengeLog.log("storage", "deleted \(item.id.path) (\(Self.size(item.bytes)))")
         await scan()
+        if !DeviceInstaller.shared.busy { DeviceInstaller.shared.reset() } // an unfinished install may be gone
     }
 
     private func scan() async {

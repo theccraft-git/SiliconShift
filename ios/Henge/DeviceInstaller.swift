@@ -93,7 +93,13 @@ final class DeviceInstaller: ObservableObject {
         return VPhoneFirmwareCatalog.pairings(for: kind.id)
     }
 
-    func reset() { phase = .idle; stage = 0; stepProgress = 0; resumable = Self.loadResume() }
+    func reset() {
+        phase = .idle
+        stage = 0
+        stepProgress = 0
+        resumable = Self.loadResume()
+        interrupted = Self.loadInterrupted()
+    }
 
     /// An install whose restore finished: its last steps (vphone's installer, then SiliconShift's machine) can
     /// run again on the same restored machine, after a failure or the app being closed, without a new
@@ -112,6 +118,43 @@ final class DeviceInstaller: ObservableObject {
         if let r, let data = try? JSONEncoder().encode(r) { try? data.write(to: Self.resumeFile) }
         else { try? FileManager.default.removeItem(at: Self.resumeFile) }
         resumable = r
+    }
+
+    /// An install that stopped before its restore finished: which attempt it was and the furthest step it
+    /// reached. SiliconShift keeps it on disk, so "Continue with install" can use the firmware already
+    /// downloaded, the restore tree already prepared and a machine already restored, instead of starting over.
+    struct Interrupted: Codable, Equatable {
+        let kind: String, iosName: String, cloudosName: String, name: String, cpus: Int
+        let iosURL: String, cloudosURL: String, device: String
+        let vm: String, ecid: UInt64
+        /// Steps done: 0 nothing prepared, 1 prepared, 2 patched, 3 restored (the last steps still to run).
+        var stage: Int
+
+        /// What the stopped attempt has ready, for the Continue card.
+        var kept: String {
+            switch stage {
+            case 0: return "Its firmware download did not finish. Firmware already downloaded is kept."
+            case 1: return "Its firmware is downloaded and prepared."
+            case 2: return "Its firmware is downloaded, prepared and patched."
+            default: return "It is restored: only the last steps remain."
+            }
+        }
+    }
+    @Published var interrupted: Interrupted? = DeviceInstaller.loadInterrupted()
+    nonisolated static var interruptedFile: URL { root.appendingPathComponent("interrupted.json") }
+    nonisolated static func loadInterrupted() -> Interrupted? {
+        guard let data = try? Data(contentsOf: interruptedFile),
+              let r = try? JSONDecoder().decode(Interrupted.self, from: data) else { return nil }
+        // Past the first step its machine must still be there: without it only a new setup makes sense.
+        if r.stage >= 1, !FileManager.default.fileExists(atPath: root.appendingPathComponent("machines/\(r.vm)").path) {
+            return nil
+        }
+        return r
+    }
+    private func saveInterrupted(_ r: Interrupted?) {
+        if let r, let data = try? JSONEncoder().encode(r) { try? data.write(to: Self.interruptedFile) }
+        else { try? FileManager.default.removeItem(at: Self.interruptedFile) }
+        interrupted = r
     }
 
     /// The last steps again, on the machine the restore left.
@@ -144,6 +187,37 @@ final class DeviceInstaller: ObservableObject {
         }
     }
 
+    /// The install again from where it stopped. The firmware already downloaded, the restore tree already
+    /// prepared in its machine folder and a machine already restored are all used where they are: only the
+    /// steps that had not run do.
+    func continueInstall() {
+        guard !busy, let p = interrupted, let kind = GuestKind.all.first(where: { $0.id == p.kind }) else { return }
+        let pairing = VPhoneFirmwarePairing(
+            device: p.device, iosName: p.iosName, iosURL: p.iosURL,
+            cloudosName: p.cloudosName, cloudosURL: p.cloudosURL,
+        )
+        phase = .running
+        stage = min(p.stage, 3)
+        stepProgress = 0
+        title = "\(p.iosName) on this \(Device.name)"
+        UIApplication.shared.isIdleTimerDisabled = true
+        let grace = UIApplication.shared.beginBackgroundTask(withName: "SiliconShift device install") {}
+        Task {
+            defer {
+                UIApplication.shared.isIdleTimerDisabled = false
+                UIApplication.shared.endBackgroundTask(grace)
+            }
+            do {
+                HengeLog.log("device-install", "continuing \(p.name) (\(p.vm)) at step \(p.stage)")
+                let mac = try await run(kind, pairing, name: p.name, cpus: p.cpus, continuing: p)
+                phase = .done("\(mac.name) is in Devices.")
+            } catch {
+                HengeLog.log("device-install", "failed: \(error)")
+                phase = .failed("\(error)")
+            }
+        }
+    }
+
     func start(_ kind: GuestKind, _ pairing: VPhoneFirmwarePairing, name: String, cpus: Int) {
         guard !busy else { return }
         phase = .running
@@ -167,15 +241,22 @@ final class DeviceInstaller: ObservableObject {
         }
     }
 
-    /// Start over: drop the restore state and go back to the chooser, so the next install is a new setup.
+    /// Start over: drop the restore state, delete the unfinished machine and its half downloads, and go back
+    /// to the chooser, so the next install is a new setup.
     func newSetup() {
+        for slug in [interrupted?.vm, resumable?.vm].compactMap({ $0 }) {
+            try? FileManager.default.removeItem(at: Self.root.appendingPathComponent("machines/\(slug)", isDirectory: true))
+        }
         saveResume(nil)
+        saveInterrupted(nil)
+        Self.removePartialDownloads()
         phase = .idle
         stage = 0
         stepProgress = 0
     }
 
-    private func run(_ kind: GuestKind, _ pairing: VPhoneFirmwarePairing, name: String, cpus: Int) async throws -> VirtualMac {
+    private func run(_ kind: GuestKind, _ pairing: VPhoneFirmwarePairing, name: String, cpus: Int,
+                     continuing: Interrupted? = nil) async throws -> VirtualMac {
         guard let resources = Self.resources else { throw message("This build has no vphone resources (scripts/package_ipa.sh copies them).") }
         guard JITBootstrap.ready else { throw message("Turn on JIT first: the restore runs the device's own restore system.") }
         let root = Self.root
@@ -183,76 +264,136 @@ final class DeviceInstaller: ObservableObject {
         try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
         setenv("VPHONE_ROOT", root.path, 1) // vphone's IPSW cache goes here too
         VPhoneResources.monolithBase = resources
-        // vphone machines only live while an install runs (a finished one moves into SiliconShift's),
-        // so any left here are from an install that failed or was killed; so are half downloads.
-        saveResume(nil)
-        Self.removeInstallerWork()
-        for leftover in (try? FileManager.default.contentsOfDirectory(at: library, includingPropertiesForKeys: nil)) ?? []
-        where leftover.lastPathComponent.hasPrefix("m-") {
-            HengeLog.log("device-install", "removing the unfinished \(leftover.lastPathComponent)")
-            try? FileManager.default.removeItem(at: leftover)
-        }
-        let cache = root.appendingPathComponent("ipsws", isDirectory: true)
-        for partial in (try? FileManager.default.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil)) ?? []
-        where partial.pathExtension == "partial" { try? FileManager.default.removeItem(at: partial) }
-        let slug = "m-" + UUID().uuidString.prefix(8).lowercased()
-        let vm = library.appendingPathComponent(slug, isDirectory: true)
-        let ecid = UInt64.random(in: 1 << 40 ..< 1 << 62)
-        HengeLog.log("device-install", "\(kind.title) \(pairing.iosName) as \(name): \(vm.lastPathComponent), ECID \(ecid)")
 
-        // 1. vphone's machine, its patch preset, and the firmware: downloaded, merged, prepared.
-        let watcher = Task { await watchDownload(pairing, cache: root.appendingPathComponent("ipsws", isDirectory: true)) }
-        defer { watcher.cancel() }
-        // vphone's GPU driver recovery: cloudOS restored in a temporary machine of this one's ROMs.
-        VPhonePCCGPURecovery.restorer = { [weak self] tree, work in
-            guard let self else { throw NSError(domain: "Henge", code: 3) }
-            let fm = FileManager.default
-            for name in ["OpenAVB.bin", "OpenSEP.bin"] {
-                try fm.copyItem(at: vm.appendingPathComponent(name), to: work.appendingPathComponent(name))
+        // vphone machines only live while an install runs (a finished one moves into SiliconShift's), so a new
+        // attempt removes the ones an earlier install failed or was killed in, and its half downloads. An attempt
+        // being continued keeps its own machine, and with it the firmware already downloaded and prepared.
+        var record: Interrupted
+        let slug: String
+        if let continuing {
+            record = continuing
+            slug = continuing.vm
+        } else {
+            saveResume(nil)
+            Self.removeInstallerWork()
+            for leftover in (try? FileManager.default.contentsOfDirectory(at: library, includingPropertiesForKeys: nil)) ?? []
+            where leftover.lastPathComponent.hasPrefix("m-") {
+                HengeLog.log("device-install", "removing the unfinished \(leftover.lastPathComponent)")
+                try? FileManager.default.removeItem(at: leftover)
             }
-            try Data(count: 512 << 10).write(to: work.appendingPathComponent("SEPStorage"))
-            let temp = VirtualMac(name: "cloudOS (GPU driver)", ecid: UInt64.random(in: 1 << 40 ..< 1 << 62), seed: 0,
-                                  ramMB: 2048, diskBytes: 64 << 30)
-            let done = DispatchSemaphore(value: 0)
-            var failure: Error?
-            Task { @MainActor in
-                do { try await self.restore(vm: work, tree: tree, mac: temp, cpus: cpus) } catch { failure = error }
-                done.signal()
+            Self.removePartialDownloads()
+            slug = "m-" + UUID().uuidString.prefix(8).lowercased()
+            record = Interrupted(kind: kind.id, iosName: pairing.iosName, cloudosName: pairing.cloudosName,
+                                 name: name, cpus: cpus, iosURL: pairing.iosURL, cloudosURL: pairing.cloudosURL,
+                                 device: pairing.device, vm: slug, ecid: UInt64.random(in: 1 << 40 ..< 1 << 62),
+                                 stage: 0)
+        }
+        let vm = library.appendingPathComponent(slug, isDirectory: true)
+        let ecid = record.ecid
+        HengeLog.log("device-install", "\(kind.title) \(pairing.iosName) as \(name): \(slug), ECID \(ecid)")
+
+        // 1. vphone's machine, its patch preset, and the firmware: downloaded, merged, prepared. A continued
+        // attempt has the bundle and its restore tree already, so the IPSWs are not downloaded again.
+        let existing = try? VPhoneLibrary(root: library).bundle(named: slug)
+        let prepared = existing != nil && (try? FirmwarePipelineLocator.restoreTree(vm)) != nil
+        if prepared {
+            HengeLog.log("device-install", "\(slug): firmware already prepared, continuing with it")
+        } else {
+            stage = 0
+            record.stage = 0
+            saveInterrupted(record) // the downloads can still be continued if this attempt is killed
+            // vphone starts each IPSW's download over, so a half file from the attempt that stopped is only
+            // taking space.
+            Self.removePartialDownloads()
+            let watcher = Task { await watchDownload(pairing, cache: root.appendingPathComponent("ipsws", isDirectory: true)) }
+            defer { watcher.cancel() }
+            // vphone's GPU driver recovery: cloudOS restored in a temporary machine of this one's ROMs.
+            VPhonePCCGPURecovery.restorer = { [weak self] tree, work in
+                guard let self else { throw NSError(domain: "Henge", code: 3) }
+                let fm = FileManager.default
+                for name in ["OpenAVB.bin", "OpenSEP.bin"] {
+                    try fm.copyItem(at: vm.appendingPathComponent(name), to: work.appendingPathComponent(name))
+                }
+                try Data(count: 512 << 10).write(to: work.appendingPathComponent("SEPStorage"))
+                let temp = VirtualMac(name: "cloudOS (GPU driver)", ecid: UInt64.random(in: 1 << 40 ..< 1 << 62), seed: 0,
+                                      ramMB: 2048, diskBytes: 64 << 30)
+                let done = DispatchSemaphore(value: 0)
+                var failure: Error?
+                Task { @MainActor in
+                    do { try await self.restore(vm: work, tree: tree, mac: temp, cpus: cpus) } catch { failure = error }
+                    done.signal()
+                }
+                done.wait()
+                if let failure { throw failure }
+                return work.appendingPathComponent("Disk.img")
             }
-            done.wait()
-            if let failure { throw failure }
-            return work.appendingPathComponent("Disk.img")
+            defer { VPhonePCCGPURecovery.restorer = nil }
+            let reuse = existing != nil
+            try await off {
+                let bundle: VPhoneBundle
+                if reuse, let kept = try? VPhoneLibrary(root: library).bundle(named: slug) {
+                    bundle = kept // an attempt that was killed before prepare finished keeps its machine
+                } else {
+                    bundle = try VPhoneBundleOperations.create(.init(
+                        name: slug, cpuCount: UInt(cpus), memoryMB: UInt64(kind.ramMB), diskSizeGB: 64,
+                        romSource: VPhoneBundleOperations.defaultROMSource(), sepromSource: VPhoneBundleOperations.defaultSEPROMSource()),
+                        in: VPhoneLibrary(root: library))
+                }
+                let identity = try PropertyListSerialization.data(fromPropertyList: ["ECID": ecid], format: .binary, options: 0)
+                try bundle.manifest.updating(machineIdentifier: identity, networkConfig: bundle.manifest.networkConfig).write(to: bundle.configURL)
+                // A prepare that was killed leaves its staging folder with part of both IPSWs in it.
+                for item in (try? FileManager.default.contentsOfDirectory(at: bundle.url, includingPropertiesForKeys: nil)) ?? []
+                where item.lastPathComponent.hasPrefix(".firmware-prepare-") {
+                    try? FileManager.default.removeItem(at: item)
+                }
+                try MonolithFirmwareCommands.run(["set-patches", "-l", library.path, slug, "--preset", kind.preset])
+                try MonolithFirmwareCommands.run(["prepare", "-l", library.path, slug, "--device", kind.id,
+                                                  "-i", pairing.iosURL, "-c", pairing.cloudosURL])
+            }
+            record.stage = 1
+            saveInterrupted(record)
         }
-        defer { VPhonePCCGPURecovery.restorer = nil }
-        try await off {
-            let bundle = try VPhoneBundleOperations.create(.init(
-                name: slug, cpuCount: UInt(cpus), memoryMB: UInt64(kind.ramMB), diskSizeGB: 64,
-                romSource: VPhoneBundleOperations.defaultROMSource(), sepromSource: VPhoneBundleOperations.defaultSEPROMSource()),
-                in: VPhoneLibrary(root: library))
-            let identity = try PropertyListSerialization.data(fromPropertyList: ["ECID": ecid], format: .binary, options: 0)
-            try bundle.manifest.updating(machineIdentifier: identity, networkConfig: bundle.manifest.networkConfig).write(to: bundle.configURL)
-            try MonolithFirmwareCommands.run(["set-patches", "-l", library.path, slug, "--preset", kind.preset])
-            try MonolithFirmwareCommands.run(["prepare", "-l", library.path, slug, "--device", kind.id,
-                                              "-i", pairing.iosURL, "-c", pairing.cloudosURL])
-        }
+
         // 2. The boot chain and kernel, patched.
-        stage = 1
-        try await off { try MonolithFirmwareCommands.run(["patch", "-l", library.path, slug]) }
+        if record.stage < 2 {
+            stage = 1
+            try await off { try MonolithFirmwareCommands.run(["patch", "-l", library.path, slug]) }
+            record.stage = 2
+            saveInterrupted(record)
+        }
 
         // 3. The restore: SiliconShift's engine boots OpenAVB in DFU, idevicerestore restores the prepared tree.
-        stage = 2
-        let tree = try await off { try FirmwarePipelineLocator.restoreTree(vm) }
         let mac = VirtualMac(name: name, ecid: ecid, seed: 0, ramMB: kind.ramMB, diskBytes: 64 << 30)
-        try await restore(vm: vm, tree: tree, mac: mac, cpus: cpus)
-        // The OS image was only the restore's: its gigabytes go before the system is written.
-        for file in (try? FileManager.default.contentsOfDirectory(at: tree, includingPropertiesForKeys: nil)) ?? []
-        where file.pathExtension == "aea" || file.pathExtension == "dmg" {
-            if (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) ?? 0 > 1 << 30 { try? FileManager.default.removeItem(at: file) }
+        let restored = record.stage >= 3 && FileManager.default.fileExists(atPath: vm.appendingPathComponent("Disk.img").path)
+        if restored {
+            HengeLog.log("device-install", "\(slug): already restored, continuing with the last steps")
+        } else {
+            stage = 2
+            // A restore that stopped may have written part of the disk and left its work folder: both start clean.
+            try? FileManager.default.removeItem(at: vm.appendingPathComponent("Disk.img"))
+            try? FileManager.default.removeItem(at: vm.appendingPathComponent("restore-work", isDirectory: true))
+            let tree = try await off { try FirmwarePipelineLocator.restoreTree(vm) }
+            try await restore(vm: vm, tree: tree, mac: mac, cpus: cpus)
+            // The OS image was only the restore's: its gigabytes go before the system is written.
+            for file in (try? FileManager.default.contentsOfDirectory(at: tree, includingPropertiesForKeys: nil)) ?? []
+            where file.pathExtension == "aea" || file.pathExtension == "dmg" {
+                if (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) ?? 0 > 1 << 30 { try? FileManager.default.removeItem(at: file) }
+            }
+            record.stage = 3
+            saveInterrupted(record)
         }
 
         // From here the restored machine is kept for a retry of the last steps.
         saveResume(Resume(kind: kind.id, osName: pairing.iosName, name: name, cpus: cpus, vm: slug, ecid: ecid))
         return try await finish(kind, osName: pairing.iosName, vm: vm, mac: mac, resources: resources)
+    }
+
+    /// vphone's downloads that stopped partway (`.partial` files): only the attempt that was running can use
+    /// them, so starting a new setup drops them.
+    nonisolated static func removePartialDownloads() {
+        let cache = root.appendingPathComponent("ipsws", isDirectory: true)
+        for partial in (try? FileManager.default.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil)) ?? []
+        where partial.pathExtension == "partial" { try? FileManager.default.removeItem(at: partial) }
     }
 
     /// vphone's installer's leftover work folders (each can hold a clone of a disk image).
@@ -304,6 +445,7 @@ final class DeviceInstaller: ObservableObject {
         made.osName = osName
         Machines.shared.add(made)
         saveResume(nil)
+        saveInterrupted(nil)
         HengeLog.log("device-install", "\(made.name): installed, added to Devices")
         return made
     }
