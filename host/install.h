@@ -18,5 +18,9 @@ int hv_install_start(HvVirtioUsb *usb, const char *ipsw, const char *workdir, ui
                      void *user);
 /* 1 while running, 0 when it succeeded, -1 when it failed. */
 int hv_install_result(void);
+/* End the session's restore and usbmuxd and let go of the USB port, so the
+   machine can be released and another session start. 0 released, -1 if the
+   restore was still running after timeout_ms (then the port is still in use). */
+int hv_install_stop(int timeout_ms);
 
 #endif

@@ -67,6 +67,19 @@ static int begin_start(char *err, size_t errlen) {
         return -1;
     }
     pthread_rwlock_wrlock(&api_lock);
+    /* The device restore runs in two installer sessions (vphone's GPU-driver
+       recovery, then the real restore), and the machine after them. A session
+       that ended releases its USB workers here instead of demanding a relaunch. */
+    if (installer_session && state == 2) {
+        if (hv_install_stop(5000) == 0) {
+            hv_vm_destroy();
+            installer_session = 0;
+            state = 0;
+            fprintf(stderr, "henge: the installer session ended, machine released\n");
+        } else {
+            fprintf(stderr, "henge: the installer session did not end; keeping its machine until a relaunch\n");
+        }
+    }
     if ((state != 0 && state != 2) || installer_session) {
         snprintf(err, errlen, "%s", installer_session
                  ? "The installer is still attached. Quit Henge and open it again before starting a Mac."
@@ -246,6 +259,8 @@ int henge_vm_install(const char *rom, const char *disk, const char *aux, uint64_
     install_progress = 0;
     installer_session = 1;
     if (hv_install_start(hv_vm_board()->vusb, ipsw, workdir, ecid, on_install_progress, NULL) != 0) {
+        installer_session = 0;
+        hv_install_stop(1000);
         snprintf(err, errlen, "The installer could not start.");
         return failed_start();
     }

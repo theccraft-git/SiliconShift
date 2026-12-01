@@ -30,8 +30,10 @@
 
 static HvVirtioUsb *g_usb;
 static int g_log;
+static int g_closing; /* the port is going away: transfers in flight end with NO_DEVICE */
 
 void hv_libusb_shim_attach(HvVirtioUsb *d) {
+    __atomic_store_n(&g_closing, 0, __ATOMIC_RELEASE);
     g_usb = d;
     g_log = getenv("HV_LIBUSB_LOG") != NULL;
 }
@@ -184,6 +186,28 @@ static int g_pipe[2] = {-1, -1};
 
 static Xfer *g_active[32]; /* the transfer each worker is running, for cancel */
 
+void hv_libusb_shim_detach(void) {
+    /* Transfers run in slices and see the flag, so any still in flight end on
+       their own; let them finish before the port they read from goes away. */
+    __atomic_store_n(&g_closing, 1, __ATOMIC_RELEASE);
+    for (int t = 0; t < 300; t++) {
+        int busy = 0;
+        for (int i = 0; i < 32; i++)
+            if (g_active[i]) busy = 1;
+        if (!busy) break;
+        usleep(10000);
+    }
+    pthread_mutex_lock(&g_mu);
+    struct libusb_device *old = g_dev;
+    if (old) old->gone = 1;
+    g_dev = NULL;
+    g_usb = NULL;
+    memset(g_outstanding, 0, sizeof g_outstanding);
+    for (int i = 0; i < 32; i++) free(g_left[i]), g_left[i] = NULL, g_left_len[i] = g_left_off[i] = 0;
+    pthread_mutex_unlock(&g_mu);
+    if (old) dev_unref(old);
+}
+
 static void sync_cb(struct libusb_transfer *t);
 
 static void complete(Xfer *x, enum libusb_transfer_status st, int actual) {
@@ -210,7 +234,7 @@ static void run(Xfer *x) {
     struct libusb_transfer *t = x->t;
     struct libusb_device *d = t->dev_handle->dev;
     int slice = 200, waited = 0, limit = t->timeout ? (int)t->timeout : 0;
-    if (d->gone) {
+    if (!g_usb || __atomic_load_n(&g_closing, __ATOMIC_ACQUIRE) || d->gone) {
         complete(x, LIBUSB_TRANSFER_NO_DEVICE, 0);
         return;
     }
@@ -307,6 +331,10 @@ static void run(Xfer *x) {
             return;
         }
         waited += slice;
+        if (__atomic_load_n(&g_closing, __ATOMIC_ACQUIRE)) {
+            complete(x, LIBUSB_TRANSFER_NO_DEVICE, 0);
+            return;
+        }
         if (__atomic_load_n(&x->cancel, __ATOMIC_ACQUIRE)) {
             complete(x, LIBUSB_TRANSFER_CANCELLED, 0);
             return;

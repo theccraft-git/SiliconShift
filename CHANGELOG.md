@@ -15,6 +15,9 @@ Every change keeps its original author in the git history.
 - The session shows that panel as a touch screen (edge swipes for Control Center and the home indicator)
   with Home, side and volume buttons. Half resolution keeps the phone's 460 ppi. Apple Watch, Apple TV
   and iPadOS are unchanged and still not installed in the app.
+- The restore no longer stops with "The installer is still attached" after preparing the firmware: the
+  engine now ends a finished installer session (vphone's GPU-driver recovery) and starts the real restore
+  in the same launch, instead of demanding the app be closed and opened again.
 
 ### The screen is a Magic Trackpad 2
 - The session's trackpad is no longer a relative mouse: the engine presents it to the Mac as

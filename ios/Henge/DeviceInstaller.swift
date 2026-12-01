@@ -213,6 +213,7 @@ final class DeviceInstaller: ObservableObject {
                 phase = .done("\(mac.name) is in Devices.")
             } catch {
                 HengeLog.log("device-install", "failed: \(error)")
+                await stopRestore()
                 phase = .failed("\(error)")
             }
         }
@@ -236,6 +237,7 @@ final class DeviceInstaller: ObservableObject {
                 phase = .done("\(mac.name) is in Devices.")
             } catch {
                 HengeLog.log("device-install", "failed: \(error)")
+                await stopRestore()
                 phase = .failed("\(error)")
             }
         }
@@ -529,6 +531,15 @@ final class DeviceInstaller: ObservableObject {
         for _ in 0..<60 where henge_vm_state() == 1 { try await Task.sleep(nanoseconds: 1_000_000_000) }
         try? FileManager.default.removeItem(at: work)
         try? FileManager.default.removeItem(at: mac.directory) // made again with the finished files
+    }
+
+    /// A failed attempt leaves its installer machine running in the engine (the restore tools can fail
+    /// without the guest stopping). Stop it, so "Continue with install" or a boot can start in this launch.
+    private func stopRestore() async {
+        if henge_vm_state() == 1 { henge_vm_stop() }
+        for _ in 0..<40 where henge_vm_state() == 1 {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
     }
 
     /// Long synchronous work (vphone's code) off the main thread.
