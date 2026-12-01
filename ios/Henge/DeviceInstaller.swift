@@ -89,7 +89,7 @@ final class DeviceInstaller: ObservableObject {
     }
 
     static func pairings(_ kind: GuestKind) -> [VPhoneFirmwarePairing] {
-        if let r = resources { VPhoneResources.siliconShiftBase = r }
+        if let r = resources { VPhoneResources.monolithBase = r }
         return VPhoneFirmwareCatalog.pairings(for: kind.id)
     }
 
@@ -131,7 +131,7 @@ final class DeviceInstaller: ObservableObject {
             do {
                 guard let resources = Self.resources else { throw message("This build has no vphone resources.") }
                 setenv("VPHONE_ROOT", Self.root.path, 1)
-                VPhoneResources.siliconShiftBase = resources
+                VPhoneResources.monolithBase = resources
                 let vm = Self.root.appendingPathComponent("machines/\(r.vm)", isDirectory: true)
                 HengeLog.log("device-install", "retrying the last steps of \(r.name) (\(r.vm))")
                 let mac = VirtualMac(name: r.name, ecid: r.ecid, seed: 0, ramMB: kind.ramMB, diskBytes: 64 << 30)
@@ -182,7 +182,7 @@ final class DeviceInstaller: ObservableObject {
         let library = root.appendingPathComponent("machines", isDirectory: true)
         try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
         setenv("VPHONE_ROOT", root.path, 1) // vphone's IPSW cache goes here too
-        VPhoneResources.siliconShiftBase = resources
+        VPhoneResources.monolithBase = resources
         // vphone machines only live while an install runs (a finished one moves into SiliconShift's),
         // so any left here are from an install that failed or was killed; so are half downloads.
         saveResume(nil)
@@ -231,13 +231,13 @@ final class DeviceInstaller: ObservableObject {
                 in: VPhoneLibrary(root: library))
             let identity = try PropertyListSerialization.data(fromPropertyList: ["ECID": ecid], format: .binary, options: 0)
             try bundle.manifest.updating(machineIdentifier: identity, networkConfig: bundle.manifest.networkConfig).write(to: bundle.configURL)
-            try SiliconShiftFirmwareCommands.run(["set-patches", "-l", library.path, slug, "--preset", kind.preset])
-            try SiliconShiftFirmwareCommands.run(["prepare", "-l", library.path, slug, "--device", kind.id,
+            try MonolithFirmwareCommands.run(["set-patches", "-l", library.path, slug, "--preset", kind.preset])
+            try MonolithFirmwareCommands.run(["prepare", "-l", library.path, slug, "--device", kind.id,
                                               "-i", pairing.iosURL, "-c", pairing.cloudosURL])
         }
         // 2. The boot chain and kernel, patched.
         stage = 1
-        try await off { try SiliconShiftFirmwareCommands.run(["patch", "-l", library.path, slug]) }
+        try await off { try MonolithFirmwareCommands.run(["patch", "-l", library.path, slug]) }
 
         // 3. The restore: SiliconShift's engine boots OpenAVB in DFU, idevicerestore restores the prepared tree.
         stage = 2
@@ -272,9 +272,9 @@ final class DeviceInstaller: ObservableObject {
             let tmp = realpath(NSTemporaryDirectory(), nil).map { String(cString: $0) } ?? NSTemporaryDirectory()
             if kind.sealsAfterRestore {
                 // a stock kernel checks the seal: the additions are written, then the system is sealed again
-                try SiliconShiftRestoredSystem.install(vm: vm)
+                try MonolithRestoredSystem.install(vm: vm)
             } else {
-                try SiliconShiftCustomFirmware.install(bundle: vm, resources: resources, workParent: tmp)
+                try MonolithCustomFirmware.install(bundle: vm, resources: resources, workParent: tmp)
             }
         }
 
