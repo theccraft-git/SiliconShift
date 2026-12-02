@@ -3,8 +3,8 @@
 // This replaces `ipsw fw aea`, which was the last thing in the CFW install path
 // that needed a Homebrew program on the machine running the install. Three
 // shapes were used: `--info` (the archive's auth data), `--key` (the symmetric
-// key) and `-o` (decrypt). The first two are here; the third is
-// `/usr/bin/aea decrypt`, which ships with macOS.
+// key) and `-o` (decrypt). All three are here. Decryption is AppleArchive's
+// stream, which is what `/usr/bin/aea decrypt` does on a Mac and what iOS can run.
 //
 // Two facts make this small. The prologue is a flat list of length-prefixed
 // key/value records, so reading it needs no framework at all. And the key
@@ -16,9 +16,14 @@
 // wkms-public.apple.com and the archive cannot be opened without fetching it.
 // That is Apple's design, not a dependency this project added — `ipsw` made the
 // same request.
+//
+// Decrypting is AppleArchive, not `/usr/bin/aea`: iOS has no `aea` tool. The
+// stream yields the original file (a cryptex `.dmg.aea` becomes its `.dmg`).
 
+import AppleArchive
 import CryptoKit
 import Foundation
+import System
 
 public enum VPhoneAEA {
     // MARK: - Errors
@@ -29,6 +34,7 @@ public enum VPhoneAEA {
         case missingAuthField(String)
         case malformedFCSResponse
         case keyFetchFailed(URL, Int)
+        case decryptFailed(String)
 
         public var errorDescription: String? {
             switch self {
@@ -42,6 +48,8 @@ public enum VPhoneAEA {
                 "Unable to read the decryption key information in this firmware file. Download the firmware again."
             case let .keyFetchFailed(url, _):
                 "Unable to download the decryption key from \(url.host() ?? url.absoluteString). Try again later."
+            case let .decryptFailed(reason):
+                reason
             }
         }
     }
@@ -139,6 +147,151 @@ public enum VPhoneAEA {
             encapsulatedKey: encapsulated,
         )
         return try "base64:" + (recipient.open(wrapped)).base64EncodedString()
+    }
+
+    /// The archive's plaintext, written to `output`. `key` is the `base64:…`
+    /// spelling `symmetricKey(of:)` returns. This is what `aea decrypt -i -o
+    /// -key-value` does, without `/usr/bin/aea`.
+    ///
+    /// A `.dmg.aea` decrypts to the disk image itself. An archive that instead
+    /// wraps that image as an Apple Archive is unwrapped to the image.
+    public static func writeDecrypted(_ input: URL, to output: URL, key: String) throws {
+        let symmetric = try symmetricKey(from: key)
+        guard let file = ArchiveByteStream.fileStream(
+            path: FilePath(input.path),
+            mode: .readOnly,
+            options: [],
+            permissions: FilePermissions(rawValue: 0o644),
+        ) else { throw Error.decryptFailed("\(input.lastPathComponent) could not be opened") }
+        defer { try? file.close() }
+        guard let context = ArchiveEncryptionContext(from: file) else {
+            throw Error.decryptFailed("\(input.lastPathComponent) is not an encrypted archive")
+        }
+        try context.setSymmetricKey(symmetric)
+        guard let decrypted = ArchiveByteStream.decryptionStream(readingFrom: file, encryptionContext: context) else {
+            throw Error.decryptFailed("\(input.lastPathComponent) could not be decrypted")
+        }
+        defer { try? decrypted.close() }
+        try write(decrypted, to: output)
+        if try isAppleArchive(output) {
+            let raw = output.appendingPathExtension("payload")
+            try extractArchivePayload(output, to: raw)
+            try FileManager.default.removeItem(at: output)
+            try FileManager.default.moveItem(at: raw, to: output)
+        }
+    }
+
+    private static func symmetricKey(from text: String) throws -> SymmetricKey {
+        var text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("base64:") { text.removeFirst("base64:".count) }
+        guard let data = Data(base64Encoded: text), data.count == 32 else {
+            throw Error.decryptFailed("The decryption key is not a 32-byte base64 key.")
+        }
+        return SymmetricKey(data: data)
+    }
+
+    private static func write(_ stream: ArchiveByteStream, to output: URL) throws {
+        if FileManager.default.fileExists(atPath: output.path) {
+            try FileManager.default.removeItem(at: output)
+        }
+        let fd = try FileDescriptor.open(
+            FilePath(output.path),
+            .writeOnly,
+            options: [.create, .truncate],
+            permissions: FilePermissions(rawValue: 0o644),
+        )
+        defer { try? fd.close() }
+        let capacity = 8 << 20
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: capacity, alignment: 16)
+        defer { buffer.deallocate() }
+        while true {
+            let count = try stream.read(into: buffer)
+            if count == 0 { break }
+            var rest = UnsafeRawBufferPointer(rebasing: buffer.prefix(count))
+            while !rest.isEmpty {
+                let wrote = try fd.write(rest)
+                if wrote == 0 { throw Error.decryptFailed("The decrypted image could not be written.") }
+                rest = UnsafeRawBufferPointer(rebasing: rest.dropFirst(wrote))
+            }
+        }
+    }
+
+    private static func isAppleArchive(_ url: URL) throws -> Bool {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let magic = try handle.read(upToCount: 4) ?? Data()
+        return magic == Data("AA01".utf8) || magic == Data("YAA1".utf8) || magic.prefix(3) == Data("pbz".utf8)
+    }
+
+    /// The first regular file in an Apple Archive, streamed to `output`.
+    private static func extractArchivePayload(_ archive: URL, to output: URL) throws {
+        guard let file = ArchiveByteStream.fileStream(
+            path: FilePath(archive.path),
+            mode: .readOnly,
+            options: [],
+            permissions: FilePermissions(rawValue: 0o644),
+        ) else { throw Error.decryptFailed("\(archive.lastPathComponent) could not be opened") }
+        defer { try? file.close() }
+        let compressed = try readMagic(archive).prefix(3) == Data("pbz".utf8)
+        let plain: ArchiveByteStream
+        if compressed {
+            guard let decompressed = ArchiveByteStream.decompressionStream(readingFrom: file) else {
+                throw Error.decryptFailed("\(archive.lastPathComponent) could not be decompressed")
+            }
+            plain = decompressed
+        } else {
+            plain = file
+        }
+        defer { if compressed { try? plain.close() } }
+        guard let decoder = ArchiveStream.decodeStream(readingFrom: plain) else {
+            throw Error.decryptFailed("\(archive.lastPathComponent) is not a disk image or an Apple Archive")
+        }
+        defer { try? decoder.close() }
+        let dat = ArchiveHeader.FieldKey("DAT")
+        let typ = ArchiveHeader.FieldKey("TYP")
+        while let header = try decoder.readHeader() {
+            guard case .uint(_, UInt64(UInt8(ascii: "F")))? = header.field(forKey: typ),
+                  case let .blob(_, size, _)? = header.field(forKey: dat)
+            else { continue }
+            try writeBlob(size, from: decoder, key: dat, to: output)
+            return
+        }
+        throw Error.decryptFailed("\(archive.lastPathComponent) has no file in it")
+    }
+
+    private static func writeBlob(
+        _ size: UInt64, from decoder: ArchiveStream, key: ArchiveHeader.FieldKey, to output: URL,
+    ) throws {
+        if FileManager.default.fileExists(atPath: output.path) {
+            try FileManager.default.removeItem(at: output)
+        }
+        let fd = try FileDescriptor.open(
+            FilePath(output.path), .writeOnly, options: [.create, .truncate],
+            permissions: FilePermissions(rawValue: 0o644),
+        )
+        defer { try? fd.close() }
+        var left = size
+        let capacity = 8 << 20
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: capacity, alignment: 16)
+        defer { buffer.deallocate() }
+        while left > 0 {
+            let count = Int(min(UInt64(capacity), left))
+            let slice = UnsafeMutableRawBufferPointer(rebasing: buffer.prefix(count))
+            try decoder.readBlob(key: key, into: slice)
+            var rest = UnsafeRawBufferPointer(slice)
+            while !rest.isEmpty {
+                let wrote = try fd.write(rest)
+                if wrote == 0 { throw Error.decryptFailed("The decrypted image could not be written.") }
+                rest = UnsafeRawBufferPointer(rebasing: rest.dropFirst(wrote))
+            }
+            left -= UInt64(count)
+        }
+    }
+
+    private static func readMagic(_ url: URL) throws -> Data {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        return try handle.read(upToCount: 4) ?? Data()
     }
 
     // MARK: - Re-encryption metadata

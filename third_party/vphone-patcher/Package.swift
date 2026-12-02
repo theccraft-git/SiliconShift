@@ -19,7 +19,8 @@ let package = Package(
         // No unsafeFlags. They drop the iOS target triple, so this C file is compiled as macOS
         // against the iPhoneOS SDK and Foundation then looks for the macOS-only NSURLHandle.h.
         .target(name: "MonolithAPFS",
-                linkerSettings: [.linkedLibrary("z"), .linkedLibrary("compression")]),
+                linkerSettings: [.linkedLibrary("z"), .linkedLibrary("bz2"), .linkedLibrary("compression"),
+                                 .linkedFramework("CoreFoundation")]),
         .target(name: "VPhonePatchKit", dependencies: [.product(name: "Capstone", package: "libcapstone-spm")]),
         .target(name: "VPhoneSign"),
         .target(name: "VPhoneArchiveKit", dependencies: ["VPhoneCoreKit", .product(name: "ArchiveKit", package: "libarchive.xcframework")]),

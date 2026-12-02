@@ -3265,54 +3265,72 @@ public struct VPhoneCustomFirmwareInstaller {
             // taken from descriptors verified to be the caller's own files.
             let systemImage = try stageCryptexImage(paths.systemOS, from: restore, as: "SystemOS-source.dmg", work: work, owner: owner)
             let appImage = try stageCryptexImage(paths.appOS, from: restore, as: "AppOS.dmg", work: work, owner: owner)
-            // `restore --offline` decrypts the image in place and keeps its
-            // .aea name, so the file may already be a plain disk image.
-            var plain = systemImage
-            if try VPhoneRestoreOperations.isAEAEncrypted(systemImage) {
-                plain = work.file("SystemOS.dmg")
-                let key = try vphoneRunBlocking { try await VPhoneAEA.symmetricKey(of: systemImage) }
-                try tool(
-                    "/usr/bin/aea",
-                    [
-                        "decrypt", "-i", systemImage.path,
-                        "-o", plain.path, "-key-value", key,
-                    ],
-                    quiet: true,
-                )
-            }
-            let osMount = work.file("mnt-os")
-            let appMount = work.file("mnt-app")
-            _ = try work.directory.directory("mnt-os", create: true, mode: 0o700)
-            _ = try work.directory.directory("mnt-app", create: true, mode: 0o700)
-            var osNeedsDetach = true
-            defer {
-                if osNeedsDetach {
-                    try? detachImage(at: osMount)
-                }
-            }
-            try attachCryptex(plain, at: osMount)
-            var appNeedsDetach = true
-            defer {
-                if appNeedsDetach {
-                    try? detachImage(at: appMount)
-                }
-            }
-            try attachCryptex(appImage, at: appMount)
-            do {
-                for (mount, destination) in [("mnt-os", os), ("mnt-app", app)] {
-                    let source = try work.directory.mountedVolume(mount)
-                    // The restored rootfs has dangling Cryptex symlinks; they
-                    // are removed as links. Set-ID bits are kept: this is
-                    // Apple's content for the guest, the guest volume is
-                    // mounted nosuid, and the copy never follows a link.
+            if MonolithDisk.shared.enabled {
+                // iOS has no `aea` and nothing to mount a second disk image on.
+                // Decrypt in process and copy straight from the image. One at a
+                // time: the decrypted disk image is removed before the next, so
+                // both do not have to sit on disk together.
+                print("[*] Copying cryptexes into the guest")
+                for (image, decrypted, destination) in [
+                    (systemImage, "SystemOS.dmg", os), (appImage, "AppOS-plain.dmg", app),
+                ] {
+                    let root = try monolithCryptexRoot(image, decryptedName: decrypted, work: work)
                     try system.removeItem(destination)
-                    try system.copyTree(from: source, to: destination, clearSetID: false)
+                    try system.copyTree(from: root, to: destination, clearSetID: false)
+                    if image.path != work.file(decrypted).path {
+                        try? FileManager.default.removeItem(at: work.file(decrypted))
+                    }
                 }
+            } else {
+                // `restore --offline` decrypts the image in place and keeps its
+                // .aea name, so the file may already be a plain disk image.
+                var plain = systemImage
+                if try VPhoneRestoreOperations.isAEAEncrypted(systemImage) {
+                    plain = work.file("SystemOS.dmg")
+                    let key = try vphoneRunBlocking { try await VPhoneAEA.symmetricKey(of: systemImage) }
+                    try tool(
+                        "/usr/bin/aea",
+                        [
+                            "decrypt", "-i", systemImage.path,
+                            "-o", plain.path, "-key-value", key,
+                        ],
+                        quiet: true,
+                    )
+                }
+                let osMount = work.file("mnt-os")
+                let appMount = work.file("mnt-app")
+                _ = try work.directory.directory("mnt-os", create: true, mode: 0o700)
+                _ = try work.directory.directory("mnt-app", create: true, mode: 0o700)
+                var osNeedsDetach = true
+                defer {
+                    if osNeedsDetach {
+                        try? detachImage(at: osMount)
+                    }
+                }
+                try attachCryptex(plain, at: osMount)
+                var appNeedsDetach = true
+                defer {
+                    if appNeedsDetach {
+                        try? detachImage(at: appMount)
+                    }
+                }
+                try attachCryptex(appImage, at: appMount)
+                do {
+                    for (mount, destination) in [("mnt-os", os), ("mnt-app", app)] {
+                        let source = try work.directory.mountedVolume(mount)
+                        // The restored rootfs has dangling Cryptex symlinks; they
+                        // are removed as links. Set-ID bits are kept: this is
+                        // Apple's content for the guest, the guest volume is
+                        // mounted nosuid, and the copy never follows a link.
+                        try system.removeItem(destination)
+                        try system.copyTree(from: source, to: destination, clearSetID: false)
+                    }
+                }
+                try detachImage(at: appMount)
+                appNeedsDetach = false
+                try detachImage(at: osMount)
+                osNeedsDetach = false
             }
-            try detachImage(at: appMount)
-            appNeedsDetach = false
-            try detachImage(at: osMount)
-            osNeedsDetach = false
         }
         try system.createSymlink(
             target: "../../../System/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
@@ -3346,6 +3364,18 @@ public struct VPhoneCustomFirmwareInstaller {
             throw ValidationError("OTA target has no unique OS image for system-app migration.")
         }
         let image = try stageCryptexImage(path, from: restore, as: "OTA-OS-source.dmg", work: work, owner: owner)
+        if MonolithDisk.shared.enabled {
+            let root = try monolithCryptexRoot(image, decryptedName: "OTA-OS.dmg", work: work)
+            let apps = try root.directory("private/var/staged_system_apps")
+            guard !(try apps.entries()).isEmpty else { throw ValidationError("Target OS has no staged system apps.") }
+            let destination = "usr/local/share/vphone-ota/apps"
+            try system.removeItem(destination)
+            try system.copyTree(from: apps, to: destination, owner: Self.guestOwner, clearSetID: false)
+            try system.writeFile("usr/local/share/vphone-ota/Upgrade.plist",
+                                 contents: system.readData(".vphone-ota-upgrade.plist"), mode: 0o644, owner: Self.guestOwner)
+            print("  [+] OTA target system-app programs staged; encrypted Data was not mounted")
+            return
+        }
         var plain = image
         if try VPhoneRestoreOperations.isAEAEncrypted(image) {
             plain = work.file("OTA-OS.dmg")
@@ -3371,6 +3401,42 @@ public struct VPhoneCustomFirmwareInstaller {
         try detachImage(at: mount)
         attached = false
         print("  [+] OTA target system-app programs staged; encrypted Data was not mounted")
+    }
+
+    /// The cryptex disk image's root, decrypted in process when it is still an
+    /// AEA file. The image stays open for as long as the returned directory does.
+    private func monolithCryptexRoot(_ image: URL, decryptedName: String, work: WorkDirectory) throws -> VPhoneConfinedDirectory {
+        var plain = image
+        if try VPhoneRestoreOperations.isAEAEncrypted(image) {
+            plain = work.file(decryptedName)
+            print("[*] Decrypting \(image.lastPathComponent)")
+            let key = try vphoneRunBlocking { try await VPhoneAEA.symmetricKey(of: image) }
+            try VPhoneAEA.writeDecrypted(image, to: plain, key: key)
+            print("[+] \(decryptedName)")
+        }
+        let opened: VPhoneAPFSImage
+        do {
+            opened = try VPhoneAPFSImage(plain, writable: false)
+        } catch {
+            throw ValidationError("\(plain.lastPathComponent) could not be opened as a disk image: \(error).")
+        }
+        print("[monolith] \(plain.lastPathComponent): \(opened.volumeNames.joined(separator: ", "))")
+        func withSystem(_ root: VPhoneConfinedDirectory) -> Bool {
+            (try? root.status("System")) != nil
+        }
+        for name in opened.volumeNames {
+            let live = try opened.volume(named: name)
+            if withSystem(live) { return live }
+        }
+        for name in opened.volumeNames {
+            if let snapshot = try? opened.volumeFromNewestSnapshot(named: name), withSystem(snapshot) {
+                return snapshot
+            }
+        }
+        guard let name = opened.volumeNames.first else {
+            throw ValidationError("\(plain.lastPathComponent) has no volume.")
+        }
+        return try opened.volume(named: name)
     }
 
     /// Open a manifest-named image inside the restore tree without following

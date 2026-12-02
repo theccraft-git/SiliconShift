@@ -2,7 +2,8 @@
    no kernel and nothing of Apple's. Written from Apple's public "Apple File System Reference" and checked
    against real images; no Apple code or binary was looked into for it.
 
-   One container image (a raw disk image, or an image wrapped in an IM4P as Apple's ramdisks are). */
+   One container image: a raw disk image, a UDIF .dmg (the cryptex images in an IPSW),
+   or an image wrapped in an IM4P as Apple's ramdisks are. */
 #ifndef HENGE_APFS_H
 #define HENGE_APFS_H
 

@@ -78,7 +78,10 @@ struct ApfsContainer {
     int nvol;
     ApfsVolume vol[MAX_VOLUMES];
     struct Writer *w;   /* opened for writing */
+    struct Udif *udif;  /* non-NULL: the file is a UDIF disk image; reads are decompressed */
 };
+
+static int image_pread(ApfsContainer *c, void *buf, size_t n, uint64_t off);
 
 static int debug_on(void) {
     static int on = -1;
@@ -104,7 +107,7 @@ static int cached_block(ApfsContainer *c, uint64_t paddr, uint8_t *buf);
 static int read_block(ApfsContainer *c, uint64_t paddr, uint8_t *buf) {
     if (paddr >= c->blocks) return -1;
     if (c->w && cached_block(c, paddr, buf)) return 0;
-    return pread(c->fd, buf, c->bs, (off_t)(c->base + paddr * c->bs)) == (ssize_t)c->bs ? 0 : -1;
+    return image_pread(c, buf, c->bs, c->base + paddr * (uint64_t)c->bs);
 }
 
 static int read_object(ApfsContainer *c, uint64_t paddr, uint8_t *buf) {
@@ -297,10 +300,12 @@ static void set_err(char *err, size_t errlen, const char *fmt, ...) {
     va_end(ap);
 }
 
+#include "apfs_udif.inc"
+
 /* An IM4P (DER: SEQUENCE { "IM4P", type, description, OCTET STRING payload, ... }): the payload's offset. */
-static uint64_t im4p_payload(int fd) {
+static uint64_t im4p_payload(ApfsContainer *c) {
     uint8_t h[64];
-    if (pread(fd, h, sizeof h, 0) != (ssize_t)sizeof h || h[0] != 0x30) return 0;
+    if (image_pread(c, h, sizeof h, 0) || h[0] != 0x30) return 0;
     size_t i = 1;
     #define DERLEN(len) do { uint8_t b_ = h[i++]; if (b_ & 0x80) { int n_ = b_ & 0x7f; len = 0; while (n_--) len = len << 8 | h[i++]; } else len = b_; } while (0)
     uint64_t len;
@@ -318,18 +323,18 @@ static uint64_t im4p_payload(int fd) {
 }
 
 /* A GPT disk: the first APFS partition's byte offset (type 7C3457EF-0000-11AA-AA11-00306543ECAC). */
-static uint64_t gpt_apfs(int fd) {
+static uint64_t gpt_apfs(ApfsContainer *c) {
     static const uint8_t apfs_type[16] = {0xef, 0x57, 0x34, 0x7c, 0x00, 0x00, 0xaa, 0x11,
                                           0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac};
     for (uint32_t sector = 512; sector <= 4096; sector *= 8) {
         uint8_t h[92];
-        if (pread(fd, h, sizeof h, sector) != (ssize_t)sizeof h || memcmp(h, "EFI PART", 8)) continue;
+        if (image_pread(c, h, sizeof h, sector) || memcmp(h, "EFI PART", 8)) continue;
         uint64_t entries = rd64(h + 72);
         uint32_t count = rd32(h + 80), size = rd32(h + 84);
         if (size < 128 || count > 1024) continue;
         uint8_t e[128];
         for (uint32_t i = 0; i < count; i++) {
-            if (pread(fd, e, sizeof e, (off_t)(entries * sector + (uint64_t)i * size)) != (ssize_t)sizeof e) break;
+            if (image_pread(c, e, sizeof e, entries * sector + (uint64_t)i * size)) break;
             if (!memcmp(e, apfs_type, 16)) return rd64(e + 32) * sector;
         }
     }
@@ -341,22 +346,25 @@ ApfsContainer *apfs_open(const char *path, char *err, size_t errlen) {
     if (!c) return NULL;
     c->fd = open(path, O_RDONLY);
     if (c->fd < 0) { set_err(err, errlen, "cannot open %s", path); free(c); return NULL; }
+    struct stat st;
+    if (fstat(c->fd, &st)) { set_err(err, errlen, "cannot open %s", path); apfs_close(c); return NULL; }
+    if (udif_load(c, (uint64_t)st.st_size, err, errlen)) { apfs_close(c); return NULL; }
     uint8_t sb[4096];
     for (int attempt = 0; attempt < 3; attempt++) {
-        c->base = attempt == 0 ? 0 : attempt == 1 ? im4p_payload(c->fd) : gpt_apfs(c->fd);
+        c->base = attempt == 0 ? 0 : attempt == 1 ? im4p_payload(c) : gpt_apfs(c);
         if (attempt && !c->base) continue;
-        if (pread(c->fd, sb, sizeof sb, (off_t)c->base) == (ssize_t)sizeof sb && !memcmp(sb + 32, "NXSB", 4)) goto found;
+        if (!image_pread(c, sb, sizeof sb, c->base) && !memcmp(sb + 32, "NXSB", 4)) goto found;
     }
-    set_err(err, errlen, "no APFS container in %s", path);
+    if (c->udif && c->udif->err) set_err(err, errlen, "%s", c->udif->err);
+    else set_err(err, errlen, "no APFS container in %s", path);
     apfs_close(c);
     return NULL;
 found:
     c->bs = rd32(sb + 36);
     if (c->bs < 4096 || c->bs > 65536) { set_err(err, errlen, "odd block size %u", c->bs); apfs_close(c); return NULL; }
-    struct stat st;
-    fstat(c->fd, &st);
     c->blocks = rd64(sb + 40);
-    uint64_t in_file = ((uint64_t)st.st_size - c->base) / c->bs;
+    uint64_t span = c->udif ? c->udif->size : (uint64_t)st.st_size;
+    uint64_t in_file = span > c->base ? (span - c->base) / c->bs : 0;
     if (in_file < c->blocks) c->blocks = in_file; /* a ramdisk image may stop before its container's end */
     /* The newest valid superblock in the checkpoint descriptor area. */
     uint32_t desc_blocks = rd32(sb + 104) & 0x7fffffff;
@@ -410,6 +418,7 @@ static void writer_free(ApfsContainer *c);
 void apfs_close(ApfsContainer *c) {
     if (!c) return;
     writer_free(c);
+    udif_free(c->udif);
     if (c->fd >= 0) close(c->fd);
     free(c);
 }
@@ -589,7 +598,7 @@ static int extent_cb(const uint8_t *k, uint16_t kl, const uint8_t *v, uint16_t v
         uint64_t n = r->size - (logical + off);
         if (n > r->c->bs) n = r->c->bs;
         if (!phys) { memset(r->buf + logical + off, 0, n); continue; } /* sparse */
-        if (pread(r->c->fd, r->buf + logical + off, n, (off_t)(r->c->base + (phys + off / r->c->bs) * r->c->bs)) != (ssize_t)n) {
+        if (image_pread(r->c, r->buf + logical + off, n, r->c->base + (phys + off / r->c->bs) * r->c->bs)) {
             r->err = 1;
             return 1;
         }

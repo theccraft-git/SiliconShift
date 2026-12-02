@@ -759,6 +759,11 @@ static int snap_max_cb(const char *name, uint64_t xid, void *user) {
 ApfsContainer *apfs_open_rw(const char *path, char *err, size_t errlen) {
     ApfsContainer *c = apfs_open(path, err, errlen);
     if (!c) return NULL;
+    if (c->udif) {
+        set_err(err, errlen, "%s is a UDIF disk image; it can be read but not written", path);
+        apfs_close(c);
+        return NULL;
+    }
     int fd = open(path, O_RDWR);
     if (fd < 0) { set_err(err, errlen, "cannot open %s for writing", path); apfs_close(c); return NULL; }
     close(c->fd);

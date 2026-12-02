@@ -31,8 +31,22 @@ public final class VPhoneAPFSImage: @unchecked Sendable {
 
     /// A volume's root directory (its live state; a sealed system's snapshot is not what is written).
     public func volume(named name: String) throws -> VPhoneConfinedDirectory {
+        try root(named: name, snapshot: false)
+    }
+
+    /// The newest snapshot of a sealed volume: the tree a cryptex actually holds
+    /// when its live root is empty.
+    public func volumeFromNewestSnapshot(named name: String) throws -> VPhoneConfinedDirectory {
+        try root(named: name, snapshot: true)
+    }
+
+    private func root(named name: String, snapshot: Bool) throws -> VPhoneConfinedDirectory {
+        lock.lock(); defer { lock.unlock() }
         for i in 0 ..< apfs_volume_count(container) {
             if let v = apfs_volume(container, i), String(cString: apfs_volume_name(v)) == name {
+                if snapshot, apfs_use_snapshot(v, nil) != 0 {
+                    throw VPhoneConfinedDirectoryError.missing("snapshot of \(name) in \(url.lastPathComponent)")
+                }
                 return VPhoneConfinedDirectory(apfs: VPhoneAPFSNode(image: self, volume: v, id: 2, path: ""))
             }
         }
