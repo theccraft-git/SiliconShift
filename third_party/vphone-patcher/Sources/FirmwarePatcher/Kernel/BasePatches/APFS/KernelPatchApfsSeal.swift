@@ -146,22 +146,33 @@ extension KernelPatcher {
         return false
     }
 
-    /// The hash mismatch (`expected` all zeros, then error 80) is logged from
-    /// `authapfs_validate_node_hash`. Returning 0 there makes the caller treat
-    /// the node as authentic. The outer `authapfs_validate_node` still has to
-    /// run: replacing it with `mov w0, #0; ret` panics during `nx_mount` while
-    /// the container cache is being built. A previous boot wrote that stub
-    /// over `pacibsp; stp x28, x27, [sp, #-0x60]!`; this puts those bytes back.
+    /// `authapfs_validate_node` and `authapfs_validate_node_hash` are the same
+    /// function in this kernel. Replacing its prologue with `mov w0, #0; ret`
+    /// panics in `nx_mount` while the container cache is built. The failure
+    /// path stays in place; the branch into it is forced to the success path,
+    /// and a status of 80 next to the log becomes 0.
     ///
-    /// Returns true when the hash function now returns 0.
+    /// A previous boot wrote that prologue stub over
+    /// `pacibsp; stp x28, x27, [sp, #-0x60]!`. This puts those two instructions
+    /// back and does not write the stub again.
     @discardableResult
     func patchApfsValidateNode() -> Bool {
-        log("\n[2c] authapfs_validate_node_hash: return 0")
+        log("\n[2c] authapfs seal failure: take the success path")
         log("  \(rootHashAnchorReport())")
         if restoreValidateNodePrologue() {
             log("  [+] restored authapfs_validate_node prologue")
         }
-        return stubHashCheck("authapfs_validate_node_hash")
+        guard let outer = functionStart(of: "authapfs_validate_node") else {
+            log("  [-] authapfs_validate_node prologue not found")
+            return false
+        }
+        log(String(format: "  authapfs_validate_node at 0x%X", outer))
+        var patched = false
+        if stubSeparateHashFunction(excluding: outer) { patched = true }
+        for name in ["failed to validate node", "hash mismatch", "can't validate modified node"] {
+            if redirectFailureLogs(name, inFunctionStartingAt: outer) { patched = true }
+        }
+        return patched
     }
 
     /// Put back the prologue a whole-function stub overwrote.
@@ -189,43 +200,150 @@ extension KernelPatcher {
         return false
     }
 
-    private func stubHashCheck(_ name: String) -> Bool {
-        guard let strOff = exactCStringOffset(name) else {
-            log("  [-] exact string \(name) not found")
-            return false
-        }
-        let refs = stringRefs(strOff, name: name)
-        if refs.isEmpty {
-            log("  [-] no code refs to \(name)")
-            return false
-        }
-        for (adrpOff, _) in refs {
-            if rootHashPredicateAlreadyStubbed(before: adrpOff) {
-                log("  [=] \(name) already returns 0")
+    /// Stub the hash check only when it is its own function. The prologue at
+    /// `outer` is `authapfs_validate_node` and must keep running.
+    private func stubSeparateHashFunction(excluding outer: Int) -> Bool {
+        guard let strOff = exactCStringOffset("authapfs_validate_node_hash") else { return false }
+        for (adrpOff, _) in stringRefs(strOff, name: "authapfs_validate_node_hash") {
+            guard let start = findFunctionStart(adrpOff, maxBack: 0x10000),
+                  start != outer,
+                  start + 8 <= buffer.data.count,
+                  isFunctionPrologue(buffer.readU32(at: start))
+            else { continue }
+            if buffer.readU32(at: start) == 0x5280_0000, buffer.readU32(at: start + 4) == ARM64.retU32 {
+                log("  [=] authapfs_validate_node_hash already returns 0")
                 return true
             }
-            guard let funcStart = findFunctionStart(adrpOff, maxBack: 0x10000),
-                  funcStart + 8 <= buffer.data.count,
-                  isFunctionPrologue(buffer.readU32(at: funcStart))
-            else { continue }
             emit(
-                funcStart,
+                start,
                 ARM64.movW0_0,
                 patchID: "kernel-boot-apfs_seal_broken.hash",
-                virtualAddress: fileOffsetToVA(funcStart),
-                description: "mov w0,#0 [\(name)]",
+                virtualAddress: fileOffsetToVA(start),
+                description: "mov w0,#0 [authapfs_validate_node_hash]",
             )
             emit(
-                funcStart + 4,
+                start + 4,
                 ARM64.ret,
                 patchID: "kernel-boot-apfs_seal_broken.hash_ret",
-                virtualAddress: fileOffsetToVA(funcStart + 4),
-                description: "ret [\(name)]",
+                virtualAddress: fileOffsetToVA(start + 4),
+                description: "ret [authapfs_validate_node_hash]",
             )
             return true
         }
-        log("  [-] function start for \(name) not found")
         return false
+    }
+
+    /// The log string is inside the failure block. The conditional branch just
+    /// above it either jumps to that block or jumps over it.
+    private func redirectFailureLogs(_ name: String, inFunctionStartingAt funcStart: Int) -> Bool {
+        guard let strOff = buffer.findString(name) else { return false }
+        var did = false
+        for (adrpOff, _) in stringRefs(strOff, name: name) {
+            guard adrpOff > funcStart, adrpOff < funcStart + 0x4000 else { continue }
+            if redirectFailureBranch(before: adrpOff, funcStart: funcStart, name: name) { did = true }
+            if zeroFailureStatus(around: adrpOff, name: name) { did = true }
+        }
+        if !did { log("  [-] no failure branch near \(name)") }
+        return did
+    }
+
+    private func redirectFailureBranch(before adrpOff: Int, funcStart: Int, name: String) -> Bool {
+        let window = max(funcStart, adrpOff - 0x80)
+        var scan = adrpOff - 4
+        while scan >= window {
+            let insn = buffer.readU32(at: scan)
+            guard let target = forwardBranchTarget(insn, at: scan), target < funcStart + 0x4000 else {
+                scan -= 4
+                continue
+            }
+            if target > adrpOff {
+                // The branch jumps over the failure log. Always take it.
+                guard let bytes = ARM64Encoder.encodeB(from: scan, to: target) else { return false }
+                emit(
+                    scan,
+                    bytes,
+                    patchID: "kernel-boot-apfs_seal_broken.fail_skip",
+                    virtualAddress: fileOffsetToVA(scan),
+                    description: "b skip [\(name)]",
+                )
+                return true
+            }
+            if target > scan, target <= adrpOff, pathLeaves(from: scan + 4, before: target) {
+                // The branch enters the failure log. The other path leaves before it.
+                emit(
+                    scan,
+                    ARM64.nop,
+                    patchID: "kernel-boot-apfs_seal_broken.fail_nop",
+                    virtualAddress: fileOffsetToVA(scan),
+                    description: "nop branch into failure [\(name)]",
+                )
+                return true
+            }
+            scan -= 4
+        }
+        return false
+    }
+
+    /// `movz Wd, #80` beside the failure log is the EAUTH status the caller panics on.
+    private func zeroFailureStatus(around adrpOff: Int, name: String) -> Bool {
+        let end = min(buffer.data.count, adrpOff + 0x60)
+        var scan = max(0, adrpOff - 0x30)
+        var did = false
+        while scan + 4 <= end {
+            let insn = buffer.readU32(at: scan)
+            if insn & 0xFFFF_FFE0 == 0x5280_0A00 {
+                emit(
+                    scan,
+                    ARM64.encodeU32(0x5280_0000 | (insn & 0x1F)),
+                    patchID: "kernel-boot-apfs_seal_broken.fail_status",
+                    virtualAddress: fileOffsetToVA(scan),
+                    description: "mov w\(insn & 0x1F), #0 [\(name)]",
+                )
+                did = true
+            }
+            scan += 4
+        }
+        return did
+    }
+
+    /// The not-taken path branches or returns before `end`, so it does not fall into the failure block.
+    private func pathLeaves(from start: Int, before end: Int) -> Bool {
+        var pc = start
+        while pc + 4 <= end, pc + 4 <= buffer.data.count {
+            let insn = buffer.readU32(at: pc)
+            if insn == ARM64.retU32 || insn & 0xFC00_0000 == 0x1400_0000 { return true }
+            pc += 4
+        }
+        return false
+    }
+
+    /// File offset of a forward conditional branch target, or nil.
+    private func forwardBranchTarget(_ insn: UInt32, at pc: Int) -> Int? {
+        let target: Int
+        if insn & 0xFF00_0010 == 0x5400_0000 {
+            let imm19 = (insn >> 5) & 0x7F_FFFF
+            target = pc + Int(Int32(bitPattern: imm19 << 13) >> 13) * 4
+        } else if let op = UInt8(exactly: insn >> 24), op == 0x34 || op == 0x35 || op == 0xB4 || op == 0xB5 {
+            let imm19 = (insn >> 5) & 0x7F_FFFF
+            target = pc + Int(Int32(bitPattern: imm19 << 13) >> 13) * 4
+        } else if insn & 0x7F00_0000 == 0x3600_0000 || insn & 0x7F00_0000 == 0x3700_0000 {
+            let imm14 = (insn >> 5) & 0x3FFF
+            target = pc + Int(Int32(bitPattern: imm14 << 18) >> 18) * 4
+        } else {
+            return nil
+        }
+        return target > pc ? target : nil
+    }
+
+    private func functionStart(of name: String) -> Int? {
+        guard let strOff = exactCStringOffset(name) else { return nil }
+        for (adrpOff, _) in stringRefs(strOff, name: name) {
+            guard let start = findFunctionStart(adrpOff, maxBack: 0x10000),
+                  isFunctionPrologue(buffer.readU32(at: start))
+            else { continue }
+            return start
+        }
+        return nil
     }
 
     private func stringRefs(_ strOff: Int, name: String) -> [(adrpOff: Int, addOff: Int)] {
@@ -339,7 +457,7 @@ extension KernelPatcher {
         // function has to keep running.
         if validated { return .alreadyBypassed }
         return .absent(
-            "kernelcache payload is \(macho.count) bytes; authapfs_validate_node_hash was not stubbed (\(patcher.rootHashAnchorReport()))"
+            "kernelcache payload is \(macho.count) bytes; the seal failure path was not redirected (\(patcher.rootHashAnchorReport()))"
         )
     }
 }

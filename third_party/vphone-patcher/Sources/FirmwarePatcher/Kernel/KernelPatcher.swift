@@ -50,7 +50,7 @@ public final class KernelPatcher: KernelPatcherBase, BufferedPatcher {
         patchApfsRootSnapshot() // 1
         patchApfsSealBroken() // 2
         patchApfsRootHashRequired() // 2b: iOS 27 authenticates a broken seal and panics
-        patchApfsValidateNode() // 2c: hash mismatch returns 0; the outer function keeps running
+        patchApfsValidateNode() // 2c: skip the seal-failure return; keep the function body
         patchBsdInitRootvp() // 3
         patchLaunchConstraints() // 4-5
         patchDebugger() // 6-7
