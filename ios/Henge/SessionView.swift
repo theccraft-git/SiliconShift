@@ -1,6 +1,7 @@
 import SwiftUI
 import GameController
 import UniformTypeIdentifiers
+import VPhoneInstaller
 
 /// A running Mac. Upright, its screen sits above a trackpad; on its side the screen fills the device
 /// and is its own trackpad. Zoomed in, the screen fills the device either way and follows the pointer.
@@ -712,6 +713,15 @@ struct SessionView: View {
         HengeLog.log("session", "screen \(mac.screen.width)x\(mac.screen.height) retina \(mac.isRetina)")
         if mac.isResearch { henge_vm_set_sep(mac.sepROM.path, mac.sepStorage.path) }
         var rc: Int32 = -1
+        // The installed Preboot kernelcache is what iBoot loads. A phone restored
+        // before the root-hash stub existed still panics until that file is rewritten.
+        if mac.isResearch {
+            let disk = mac.disk
+            HengeLog.log("session", "checking the guest kernel's root-hash check")
+            let repair = await Task.detached { GuestKernelBootRepair.prepare(disk: disk) }.value
+            HengeLog.log("session", repair.logLine)
+            if case .updated = repair { InstantResume.discard(for: mac) }
+        }
         if InstantResume.enabled, let at = InstantResume.saved(for: mac, ramMB: ram, cpus: cpus) {
             HengeLog.log("resume", "picking up the Mac saved \(Int(Date().timeIntervalSince(at))) s ago")
             let t0 = Date()

@@ -84,6 +84,9 @@ extension KernelPatcher {
     /// skipped. A volume this installer wrote has zero node hashes, so that
     /// check panics (`authapfs_validate_node` error 80) on the way to the
     /// mount. The predicate that decides to run it returns 0 instead.
+    ///
+    /// Returns true when the predicate now returns 0, including when a previous
+    /// run already stubbed it. Nothing is emitted in that case.
     @discardableResult
     func patchApfsRootHashRequired() -> Bool {
         log("\n[2b] is_root_hash_authentication_required: return 0")
@@ -98,10 +101,16 @@ extension KernelPatcher {
             return false
         }
         for (adrpOff, _) in refs {
-            guard let funcStart = findFunctionStart(adrpOff) else { continue }
-            // The predicate is a small function. A hit this far back is the
-            // mount path, and stubbing that would skip the mount itself.
-            guard adrpOff - funcStart <= 0x800 else { continue }
+            if rootHashPredicateAlreadyStubbed(before: adrpOff) {
+                log("  [=] already returns 0")
+                return true
+            }
+            // The string is logged from this predicate, so the function that
+            // references it is the one to stub, however far the prologue sits.
+            guard let funcStart = findFunctionStart(adrpOff, maxBack: 0x8000),
+                  funcStart + 8 <= buffer.data.count,
+                  buffer.readU32(at: funcStart) == ARM64.pacibspU32
+            else { continue }
             emit(
                 funcStart,
                 ARM64.movW0_0,
@@ -121,4 +130,75 @@ extension KernelPatcher {
         log("  [-] function start not found")
         return false
     }
+
+    /// The stub replaces `pacibsp` and the next prologue instruction, so a
+    /// second pass sees `mov w0, #0; ret` followed by the old third instruction
+    /// (a stack store or `sub sp`) and sitting right after the previous
+    /// function. An early `mov w0, #0; ret` inside the body is not that shape.
+    private func rootHashPredicateAlreadyStubbed(before adrpOff: Int) -> Bool {
+        let count = buffer.data.count
+        guard adrpOff >= 8, adrpOff <= count else { return false }
+        let stop = max(0, adrpOff - 0x8000)
+        var scan = (adrpOff - 4) & ~3
+        while scan >= 4, scan > stop, scan + 12 <= count {
+            let insn = buffer.readU32(at: scan)
+            if insn == ARM64.pacibspU32 { return false }
+            if insn == 0x5280_0000,
+               buffer.readU32(at: scan + 4) == ARM64.retU32,
+               rootHashPrologueRemainder(buffer.readU32(at: scan + 8)),
+               rootHashPrecededByFunctionEnd(scan)
+            {
+                return true
+            }
+            scan -= 4
+        }
+        return false
+    }
+
+    private func rootHashPrecededByFunctionEnd(_ offset: Int) -> Bool {
+        var scan = offset - 4
+        var skipped = 0
+        while scan >= 0, skipped < 6, scan + 4 <= buffer.data.count {
+            let insn = buffer.readU32(at: scan)
+            if insn == ARM64.nopU32 {
+                skipped += 1
+                scan -= 4
+                continue
+            }
+            if insn == ARM64.retU32 || insn == ARM64.retaaU32 || insn == ARM64.retabU32 { return true }
+            if insn & 0xFC00_0000 == 0x1400_0000 { return true } // B
+            return false
+        }
+        return false
+    }
+
+    /// The instruction that used to be third in the prologue, left behind the stub.
+    private func rootHashPrologueRemainder(_ insn: UInt32) -> Bool {
+        if insn & 0xFF00_03FF == 0xD100_03FF { return true } // sub sp, sp, #imm
+        if insn & 0xFFC0_03E0 == 0xA900_03E0 || insn & 0xFFC0_03E0 == 0xA980_03E0 { return true } // stp …, [sp]
+        if insn & 0xFFC0_03FF == 0x9100_03FD { return true } // add x29, sp, #imm
+        return false
+    }
+
+    /// Stub root-hash authentication in a decompressed kernelcache.
+    /// `.alreadyBypassed` writes nothing. `.absent` means this kernel has no such check.
+    public static func bypassRootHashAuthentication(in macho: Data) -> KernelRootHashBypassResult {
+        let patcher = KernelPatcher(data: macho, verbose: true)
+        patcher.parseMachO()
+        guard !patcher.segments.isEmpty else { return .absent }
+        patcher.buildADRPIndex()
+        guard patcher.patchApfsRootHashRequired() else { return .absent }
+        guard !patcher.patches.isEmpty else { return .alreadyBypassed }
+        return .patched(patcher.patchedData)
+    }
+}
+
+/// What ``KernelPatcher/bypassRootHashAuthentication(in:)`` did to a kernelcache.
+public enum KernelRootHashBypassResult: Sendable {
+    /// The payload, with the predicate stubbed.
+    case patched(Data)
+    /// The predicate already returns 0.
+    case alreadyBypassed
+    /// This kernel does not authenticate a root hash that way.
+    case absent
 }

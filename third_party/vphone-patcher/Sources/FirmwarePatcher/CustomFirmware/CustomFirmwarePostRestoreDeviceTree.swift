@@ -260,6 +260,32 @@ public enum CustomFirmwarePostRestoreDeviceTree {
         return try container.rebuilt(im4pBytes: sourceIM4P)
     }
 
+    /// The same IMG4 with root-hash authentication stubbed in its kernel.
+    /// The personalized IM4M stays. `.alreadyBypassed` and `.absent` leave the
+    /// file unchanged.
+    public static func kernelcacheBypassingRootHashAuthentication(_ image4: Data) throws -> KernelRootHashBypassResult {
+        let container = try Container(image4)
+        let im4p = try IM4P(container.im4pBytes)
+        guard im4p.fourcc == "krnl" else {
+            throw PatcherError.invalidFormat("Preboot kernelcache fourcc is '\(im4p.fourcc)', expected 'krnl'")
+        }
+        guard !im4p.isEncrypted else {
+            throw PatcherError.invalidFormat("Preboot kernelcache payload is encrypted")
+        }
+        switch KernelPatcher.bypassRootHashAuthentication(in: try im4p.payload()) {
+        case .absent:
+            return .absent
+        case .alreadyBypassed:
+            return .alreadyBypassed
+        case let .patched(macho):
+            let rebuilt = try IM4PHandler.repack(
+                patchedPayload: macho, original: im4p, paypSource: container.im4pBytes,
+            )
+            guard container.isIMG4 else { return .patched(rebuilt) }
+            return .patched(try container.rebuilt(im4pBytes: rebuilt))
+        }
+    }
+
     /// The container, payload and flat tree of a device tree file. Refuses a
     /// payload that is not a device tree, is encrypted, or came back still
     /// compressed.

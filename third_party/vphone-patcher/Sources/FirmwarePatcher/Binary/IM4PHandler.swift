@@ -74,6 +74,21 @@ public enum IM4PHandler {
         }
     }
 
+    /// The same rebuild `save` writes, as bytes. `paypSource` is the original
+    /// IM4P (PAYP tail included) the new container should keep.
+    public static func repack(patchedPayload: Data, original: IM4P, paypSource: Data) throws -> Data {
+        let newIM4P = try IM4P(
+            fourcc: original.fourcc,
+            description: original.description,
+            payload: patchedPayload,
+            compression: lzfseFourCCs.contains(original.fourcc) ? "lzfse" : nil,
+        )
+        if paypPreservingFourCCs.contains(original.fourcc) {
+            return try appendPAYPIfPresent(from: paypSource, to: newIM4P.data)
+        }
+        return newIM4P.data
+    }
+
     private static func appendPAYPIfPresent(from original: Data, to rebuilt: Data) throws -> Data {
         guard let start = paypStart(in: original) else {
             return rebuilt
