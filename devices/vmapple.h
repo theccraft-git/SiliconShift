@@ -81,6 +81,7 @@ typedef struct HvVmapple {
     HvUsbx *usbx;            /* vresearch101: keyboard, hub and touch screen (instead of usb) */
     HvVpiop *vpiop;          /* vresearch101: the SEP mailbox */
     uint8_t *scratch;        /* vresearch101: avp-scratch RAM above the config window, to 0x700000 */
+    uint8_t *resident;       /* vresearch101: iLLB SRAM at 0x1fc000000, 16 MB */
     int research;            /* vresearch101 (HV_MACHINE=vresearch101): board 0x90, the SEP mailbox, GXF */
     void *ctrr, *sealed;
     pthread_t prefault_thread;

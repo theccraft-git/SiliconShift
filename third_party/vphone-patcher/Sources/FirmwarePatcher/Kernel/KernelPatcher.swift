@@ -49,6 +49,7 @@ public final class KernelPatcher: KernelPatcherBase, BufferedPatcher {
         // Apply patches in order (matching Python find_all)
         patchApfsRootSnapshot() // 1
         patchApfsSealBroken() // 2
+        patchApfsRootHashRequired() // 2b: iOS 27 authenticates a broken seal and panics
         patchBsdInitRootvp() // 3
         patchLaunchConstraints() // 4-5
         patchDebugger() // 6-7

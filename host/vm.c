@@ -321,6 +321,9 @@ void hv_vm_destroy(void) {
     atomic_store_explicit(&display_pvg, NULL, memory_order_release);
     os_unfair_lock_unlock(&display_lock);
     stop_pointer();
+    /* The SEP core shares this guest's RAM. It has to leave before that RAM
+       is unmapped, or the next start runs into the core that is still using it. */
+    hv_sep_stop();
     hv_net_detach();
     net_on = 0;
     hv_audio_detach();

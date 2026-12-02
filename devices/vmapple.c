@@ -334,6 +334,7 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
         if (VMAPPLE_MEM + ram_size <= 0x1fc000000ull) {
             uint8_t *sram = mmap(NULL, 0x1000000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
             if (sram == MAP_FAILED) return -1;
+            b->resident = sram;
             hv_machine_add_ram(m, 0x1fc000000ull, 0x1000000, sram, 0);
         }
         b->vpiop = hv_vpiop_create(m, b->gic, 0x30250000, 32 + 0x14);
@@ -432,6 +433,8 @@ void hv_vmapple_destroy(HvVmapple *b) {
     free(b->cfg);
     if (b->rom && b->rom != MAP_FAILED) munmap(b->rom, ROM_SIZE);
     if (b->ram && b->ram != MAP_FAILED) munmap(b->ram, b->ram_size);
+    if (b->scratch) munmap(b->scratch, 0x200000);
+    if (b->resident) munmap(b->resident, 0x1000000);
     if (b->ram_fd >= 0) close(b->ram_fd);
     memset(b, 0, sizeof *b);
     b->ram_fd = -1;

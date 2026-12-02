@@ -79,4 +79,46 @@ extension KernelPatcher {
         log("  [-] conditional branch to seal-broken panic not found")
         return false
     }
+
+    /// iOS 27 still authenticates the root hash after the seal-broken panic is
+    /// skipped. A volume this installer wrote has zero node hashes, so that
+    /// check panics (`authapfs_validate_node` error 80) on the way to the
+    /// mount. The predicate that decides to run it returns 0 instead.
+    @discardableResult
+    func patchApfsRootHashRequired() -> Bool {
+        log("\n[2b] is_root_hash_authentication_required: return 0")
+
+        guard let strOff = buffer.findString("root hash authentication is required") else {
+            log("  [-] string not found")
+            return false
+        }
+        let refs = findStringRefs(strOff, in: apfsTextRange())
+        if refs.isEmpty {
+            log("  [-] no code refs")
+            return false
+        }
+        for (adrpOff, _) in refs {
+            guard let funcStart = findFunctionStart(adrpOff) else { continue }
+            // The predicate is a small function. A hit this far back is the
+            // mount path, and stubbing that would skip the mount itself.
+            guard adrpOff - funcStart <= 0x800 else { continue }
+            emit(
+                funcStart,
+                ARM64.movW0_0,
+                patchID: "kernel-boot-apfs_seal_broken.auth",
+                virtualAddress: fileOffsetToVA(funcStart),
+                description: "mov w0,#0 [is_root_hash_authentication_required]",
+            )
+            emit(
+                funcStart + 4,
+                ARM64.ret,
+                patchID: "kernel-boot-apfs_seal_broken.auth_ret",
+                virtualAddress: fileOffsetToVA(funcStart + 4),
+                description: "ret [is_root_hash_authentication_required]",
+            )
+            return true
+        }
+        log("  [-] function start not found")
+        return false
+    }
 }

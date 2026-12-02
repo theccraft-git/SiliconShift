@@ -16,6 +16,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "aes.h"
 #include "dispatch.h"
 #include "gicv3.h"
 #include "timer.h"
@@ -33,6 +34,10 @@
 static HvMachine sm;
 static HvCpu *scpu;
 static HvGic *sgic;
+static HvAes *saes;
+static pthread_t sthread;
+static int srunning;
+static uint8_t *srom, *ssram, *stz0, *svstd;
 static int store_fd = -1;
 static uint32_t st_enable, st_status, st_done;
 static uint64_t st_notify;
@@ -139,17 +144,17 @@ int hv_sep_start(HvVmapple *b, const char *rom_path, const char *storage_path, v
     int r = jit_rx ? hv_machine_init_jit(&sm, jit_rx, jit_rw, jit_bytes) : hv_machine_init(&sm, jit_bytes);
     if (r) return -1;
     sm.log = b->m->log;
-    uint8_t *rom = ram_or_die(ROM_SIZE), *sram = ram_or_die(SRAM_SIZE), *tz0 = ram_or_die(TZ0_SIZE), *vstd = ram_or_die(VSTD_SIZE);
-    if (!rom || !sram || !tz0 || !vstd) return -1;
+    srom = ram_or_die(ROM_SIZE); ssram = ram_or_die(SRAM_SIZE); stz0 = ram_or_die(TZ0_SIZE); svstd = ram_or_die(VSTD_SIZE);
+    if (!srom || !ssram || !stz0 || !svstd) return -1;
     FILE *f = fopen(rom_path, "rb");
     if (!f) return -1;
-    size_t n = fread(rom, 1, ROM_SIZE, f);
+    size_t n = fread(srom, 1, ROM_SIZE, f);
     fclose(f);
     if (!n) return -1;
-    hv_machine_add_ram(&sm, ROM_BASE, ROM_SIZE, rom, 0);
-    hv_machine_add_ram(&sm, SRAM_BASE, SRAM_SIZE, sram, 0);
-    hv_machine_add_ram(&sm, TZ0_BASE, TZ0_SIZE, tz0, 0);
-    hv_machine_add_ram(&sm, VSTD_BASE, VSTD_SIZE, vstd, 0);
+    hv_machine_add_ram(&sm, ROM_BASE, ROM_SIZE, srom, 0);
+    hv_machine_add_ram(&sm, SRAM_BASE, SRAM_SIZE, ssram, 0);
+    hv_machine_add_ram(&sm, TZ0_BASE, TZ0_SIZE, stz0, 0);
+    hv_machine_add_ram(&sm, VSTD_BASE, VSTD_SIZE, svstd, 0);
     hv_machine_add_ram(&sm, 0x70000000ull, b->ram_size, b->ram, 0); /* the AP's RAM, shared */
     hv_cfg_attach(&sm, 0x400000ull, b->cfg);                      /* ACFG: sepOS's TRNG reads its random word */
     if (b->scratch) hv_machine_add_ram(&sm, 0x500000ull, 0x200000, b->scratch, 0); /* avp-scratch, shared (the SEP ROM reads it) */
@@ -157,7 +162,7 @@ int hv_sep_start(HvVmapple *b, const char *rom_path, const char *storage_path, v
     hv_machine_add_mmio(&sm, VSTR_BASE, 0x4000, NULL, vstr_read, vstr_write, "sep-storage");
     /* sepOS programs an AES engine at 0x30220000 (SPI 0x12), the same address the AP uses.
        A zero stub there never completes a command, so AppleSEPManager stays in "SEP/OS failed to boot". */
-    hv_aes_create(&sm, sgic, 0x30220000ull, 0x30230000ull, 32 + 0x12);
+    saes = hv_aes_create(&sm, sgic, 0x30220000ull, 0x30230000ull, 32 + 0x12);
     hv_vpiop_attach_sep(b->vpiop, &sm, sgic, 0x30250000ull, 32 + 0x14);
     store_fd = storage_path ? open(storage_path, O_RDWR) : -1;
     if (store_fd < 0) fprintf(stderr, "hengevm: no SEPStorage: sepOS will panic in SEPD/VSTR\n");
@@ -170,15 +175,36 @@ int hv_sep_start(HvVmapple *b, const char *rom_path, const char *storage_path, v
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8u << 20);
-    pthread_t t;
-    if (pthread_create(&t, &attr, sep_thread, NULL)) return -1;
+    if (pthread_create(&sthread, &attr, sep_thread, NULL)) {
+        pthread_attr_destroy(&attr);
+        return -1;
+    }
+    pthread_attr_destroy(&attr);
+    srunning = 1;
     fprintf(stderr, "hengevm: SEP core started from %s\n", rom_path);
     return 0;
 }
 
 void hv_sep_stop(void) {
-    if (!scpu) return;
-    scpu->halted = 3;
-    hv_machine_kick_all(&sm);
-    hv_cpu_wake(scpu);
+    if (srunning) {
+        if (scpu) {
+            scpu->halted = 3;
+            hv_machine_kick_all(&sm);
+            hv_cpu_wake(scpu);
+        }
+        pthread_join(sthread, NULL);
+        srunning = 0;
+    }
+    if (!scpu && !srom) return;
+    if (store_fd >= 0) { close(store_fd); store_fd = -1; }
+    hv_machine_free(&sm);
+    if (sgic) { pthread_mutex_destroy(&sgic->mu); free(sgic); sgic = NULL; }
+    free(saes); saes = NULL;
+    if (srom) munmap(srom, ROM_SIZE);
+    if (ssram) munmap(ssram, SRAM_SIZE);
+    if (stz0) munmap(stz0, TZ0_SIZE);
+    if (svstd) munmap(svstd, VSTD_SIZE);
+    srom = ssram = stz0 = svstd = NULL;
+    free(scpu);
+    scpu = NULL;
 }
