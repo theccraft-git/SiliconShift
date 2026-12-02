@@ -8,7 +8,9 @@
      0x70000000  the AP's RAM */
 #include "sep.h"
 
+#include <errno.h>
 #include <fcntl.h>
+#include <malloc/malloc.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +38,7 @@ static HvCpu *scpu;
 static HvGic *sgic;
 static HvAes *saes;
 static pthread_t sthread;
-static int srunning;
+static int srunning, sinited;
 static uint8_t *srom, *ssram, *stz0, *svstd;
 static int store_fd = -1;
 static uint32_t st_enable, st_status, st_done;
@@ -141,16 +143,39 @@ static void *ram_or_die(uint64_t size) {
 
 int hv_sep_start(HvVmapple *b, const char *rom_path, const char *storage_path, void *jit_rx, void *jit_rw, size_t jit_bytes) {
     slog = getenv("HV_SEP_LOG") != NULL;
+    /* The kernel repair just freed a large buffer. Hand those pages back before
+       this core's tables and RAM are asked for. */
+    malloc_zone_pressure_relief(NULL, 0);
+    if (sinited) hv_sep_stop();
     int r = jit_rx ? hv_machine_init_jit(&sm, jit_rx, jit_rw, jit_bytes) : hv_machine_init(&sm, jit_bytes);
-    if (r) return -1;
+    if (r) {
+        fprintf(stderr, "hengevm: SEP JIT init failed (%zu MB at %p/%p)\n", jit_bytes >> 20, jit_rx, jit_rw);
+        fflush(stderr);
+        hv_machine_free(&sm);
+        return -1;
+    }
+    sinited = 1;
     sm.log = b->m->log;
     srom = ram_or_die(ROM_SIZE); ssram = ram_or_die(SRAM_SIZE); stz0 = ram_or_die(TZ0_SIZE); svstd = ram_or_die(VSTD_SIZE);
-    if (!srom || !ssram || !stz0 || !svstd) return -1;
-    FILE *f = fopen(rom_path, "rb");
-    if (!f) return -1;
+    if (!srom || !ssram || !stz0 || !svstd) {
+        fprintf(stderr, "hengevm: SEP RAM mmap failed (rom %p sram %p tz0 %p vstd %p): %s\n",
+                (void *)srom, (void *)ssram, (void *)stz0, (void *)svstd, strerror(errno));
+        fflush(stderr);
+        return -1;
+    }
+    FILE *f = fopen(rom_path ? rom_path : "", "rb");
+    if (!f) {
+        fprintf(stderr, "hengevm: cannot open SEP ROM %s: %s\n", rom_path ? rom_path : "(null)", strerror(errno));
+        fflush(stderr);
+        return -1;
+    }
     size_t n = fread(srom, 1, ROM_SIZE, f);
     fclose(f);
-    if (!n) return -1;
+    if (!n) {
+        fprintf(stderr, "hengevm: SEP ROM %s is empty\n", rom_path);
+        fflush(stderr);
+        return -1;
+    }
     hv_machine_add_ram(&sm, ROM_BASE, ROM_SIZE, srom, 0);
     hv_machine_add_ram(&sm, SRAM_BASE, SRAM_SIZE, ssram, 0);
     hv_machine_add_ram(&sm, TZ0_BASE, TZ0_SIZE, stz0, 0);
@@ -176,8 +201,17 @@ int hv_sep_start(HvVmapple *b, const char *rom_path, const char *storage_path, v
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8u << 20);
     if (pthread_create(&sthread, &attr, sep_thread, NULL)) {
+        int err = errno;
         pthread_attr_destroy(&attr);
-        return -1;
+        /* A large stack is refused once the repair has filled the address space.
+           The default stack is enough for this core. */
+        pthread_attr_init(&attr);
+        if (pthread_create(&sthread, &attr, sep_thread, NULL)) {
+            fprintf(stderr, "hengevm: SEP thread failed (8 MB stack: %s; default: %s)\n", strerror(err), strerror(errno));
+            fflush(stderr);
+            pthread_attr_destroy(&attr);
+            return -1;
+        }
     }
     pthread_attr_destroy(&attr);
     srunning = 1;
@@ -195,7 +229,8 @@ void hv_sep_stop(void) {
         pthread_join(sthread, NULL);
         srunning = 0;
     }
-    if (!scpu && !srom) return;
+    if (!sinited) return;
+    sinited = 0;
     if (store_fd >= 0) { close(store_fd); store_fd = -1; }
     hv_machine_free(&sm);
     if (sgic) { pthread_mutex_destroy(&sgic->mu); free(sgic); sgic = NULL; }

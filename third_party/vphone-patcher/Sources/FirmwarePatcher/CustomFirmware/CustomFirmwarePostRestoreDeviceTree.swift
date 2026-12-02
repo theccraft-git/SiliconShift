@@ -273,8 +273,8 @@ public enum CustomFirmwarePostRestoreDeviceTree {
             throw PatcherError.invalidFormat("Preboot kernelcache payload is encrypted")
         }
         switch KernelPatcher.bypassRootHashAuthentication(in: try im4p.payload()) {
-        case .absent:
-            return .absent
+        case let .absent(detail):
+            return .absent(detail)
         case .alreadyBypassed:
             return .alreadyBypassed
         case let .patched(macho):

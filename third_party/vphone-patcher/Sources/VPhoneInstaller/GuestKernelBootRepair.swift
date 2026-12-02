@@ -60,9 +60,10 @@ public enum GuestKernelBootRepair {
         if remembered(disk, matches: current) {
             return .alreadyBypassed
         }
+        print("[monolith] Preboot kernelcache \(kernel.bytes.count) bytes on \(kernel.volume)")
         switch try CustomFirmwarePostRestoreDeviceTree.kernelcacheBypassingRootHashAuthentication(kernel.bytes) {
-        case .absent:
-            return .notApplicable("this kernel has no root-hash authentication check")
+        case let .absent(detail):
+            return .notApplicable(detail)
         case .alreadyBypassed:
             remember(disk, digest: current)
             return .alreadyBypassed

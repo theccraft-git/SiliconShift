@@ -90,8 +90,23 @@ extension KernelPatcher {
     @discardableResult
     func patchApfsRootHashRequired() -> Bool {
         log("\n[2b] is_root_hash_authentication_required: return 0")
+        log("  kernel buffer \(buffer.count) bytes; seal string \(buffer.findString("root volume seal is broken") == nil ? "absent" : "present")")
 
-        guard let strOff = buffer.findString("root hash authentication is required") else {
+        // The boot log prints the function name through __func__. The sentence
+        // beside it is not always one C string, so either anchor is enough.
+        let needles = [
+            "root hash authentication is required",
+            "is_root_hash_authentication_required",
+        ]
+        var strOff: Int?
+        for needle in needles {
+            if let found = buffer.findString(needle) {
+                strOff = found
+                log("  anchor \(needle)")
+                break
+            }
+        }
+        guard let strOff else {
             log("  [-] string not found")
             return false
         }
@@ -185,9 +200,13 @@ extension KernelPatcher {
     public static func bypassRootHashAuthentication(in macho: Data) -> KernelRootHashBypassResult {
         let patcher = KernelPatcher(data: macho, verbose: true)
         patcher.parseMachO()
-        guard !patcher.segments.isEmpty else { return .absent }
+        guard !patcher.segments.isEmpty else {
+            return .absent("kernelcache payload is \(macho.count) bytes and is not a Mach-O")
+        }
         patcher.buildADRPIndex()
-        guard patcher.patchApfsRootHashRequired() else { return .absent }
+        guard patcher.patchApfsRootHashRequired() else {
+            return .absent("kernelcache payload is \(macho.count) bytes and has no plaintext root-hash check")
+        }
         guard !patcher.patches.isEmpty else { return .alreadyBypassed }
         return .patched(patcher.patchedData)
     }
@@ -199,6 +218,6 @@ public enum KernelRootHashBypassResult: Sendable {
     case patched(Data)
     /// The predicate already returns 0.
     case alreadyBypassed
-    /// This kernel does not authenticate a root hash that way.
-    case absent
+    /// This kernel does not authenticate a root hash that way. The string says what was searched.
+    case absent(String)
 }
