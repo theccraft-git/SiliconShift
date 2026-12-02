@@ -146,63 +146,94 @@ extension KernelPatcher {
         return false
     }
 
-    /// The guest panics immediately after this function logs
-    /// `failed to validate node … - 80`. Its node hashes are the zeros a
-    /// rewritten sealed volume carries. Returning 0 makes the mount treat the
-    /// node as valid. The `__func__` string is the anchor: the sentence
-    /// "root hash authentication is required" is not in this kernelcache.
+    /// The hash mismatch (`expected` all zeros, then error 80) is logged from
+    /// `authapfs_validate_node_hash`. Returning 0 there makes the caller treat
+    /// the node as authentic. The outer `authapfs_validate_node` still has to
+    /// run: replacing it with `mov w0, #0; ret` panics during `nx_mount` while
+    /// the container cache is being built. A previous boot wrote that stub
+    /// over `pacibsp; stp x28, x27, [sp, #-0x60]!`; this puts those bytes back.
     ///
-    /// Returns true when that function now returns 0, including when a previous
-    /// run already stubbed it. Nothing is emitted in that case.
+    /// Returns true when the hash function now returns 0.
     @discardableResult
     func patchApfsValidateNode() -> Bool {
-        log("\n[2c] authapfs_validate_node: return 0")
+        log("\n[2c] authapfs_validate_node_hash: return 0")
         log("  \(rootHashAnchorReport())")
-        let names = ["authapfs_validate_node", "authapfs_validate_node_hash"]
-        for name in names {
-            guard let strOff = exactCStringOffset(name) else {
-                log("  [-] exact string \(name) not found")
-                continue
-            }
-            var refs = findStringRefs(strOff, in: apfsTextRange())
-            if refs.isEmpty {
-                refs = findStringRefs(strOff)
-                log("  \(name): no refs in the APFS kext; \(refs.count) in the whole kernel")
-            }
-            if refs.isEmpty {
-                log("  [-] no code refs to \(name)")
-                continue
-            }
-            for (adrpOff, _) in refs {
-                // The stub removes pacibsp. Recognise mov/ret at the old prologue
-                // before searching, or the search lands in the previous function.
-                if rootHashPredicateAlreadyStubbed(before: adrpOff) {
-                    log("  [=] \(name) already returns 0")
-                    return true
-                }
-                guard let funcStart = findFunctionStart(adrpOff, maxBack: 0x10000),
-                      funcStart + 8 <= buffer.data.count
-                else { continue }
-                guard isFunctionPrologue(buffer.readU32(at: funcStart)) else { continue }
-                emit(
-                    funcStart,
-                    ARM64.movW0_0,
-                    patchID: "kernel-boot-apfs_seal_broken.validate",
-                    virtualAddress: fileOffsetToVA(funcStart),
-                    description: "mov w0,#0 [\(name)]",
-                )
-                emit(
-                    funcStart + 4,
-                    ARM64.ret,
-                    patchID: "kernel-boot-apfs_seal_broken.validate_ret",
-                    virtualAddress: fileOffsetToVA(funcStart + 4),
-                    description: "ret [\(name)]",
-                )
-                return true
-            }
-            log("  [-] function start for \(name) not found")
+        if restoreValidateNodePrologue() {
+            log("  [+] restored authapfs_validate_node prologue")
+        }
+        return stubHashCheck("authapfs_validate_node_hash")
+    }
+
+    /// Put back the prologue a whole-function stub overwrote.
+    private func restoreValidateNodePrologue() -> Bool {
+        guard let strOff = exactCStringOffset("authapfs_validate_node") else { return false }
+        for (adrpOff, _) in stringRefs(strOff, name: "authapfs_validate_node") {
+            guard let stub = stubbedPrologueOffset(before: adrpOff) else { continue }
+            emit(
+                stub,
+                ARM64.pacibsp,
+                patchID: "kernel-boot-apfs_seal_broken.validate_restore",
+                virtualAddress: fileOffsetToVA(stub),
+                description: "pacibsp [restore authapfs_validate_node]",
+            )
+            // stp x28, x27, [sp, #-0x60]!  — the instruction the stub replaced.
+            emit(
+                stub + 4,
+                ARM64.encodeU32(0xA9BA_6FFC),
+                patchID: "kernel-boot-apfs_seal_broken.validate_restore_stp",
+                virtualAddress: fileOffsetToVA(stub + 4),
+                description: "stp x28, x27, [sp, #-0x60]! [restore authapfs_validate_node]",
+            )
+            return true
         }
         return false
+    }
+
+    private func stubHashCheck(_ name: String) -> Bool {
+        guard let strOff = exactCStringOffset(name) else {
+            log("  [-] exact string \(name) not found")
+            return false
+        }
+        let refs = stringRefs(strOff, name: name)
+        if refs.isEmpty {
+            log("  [-] no code refs to \(name)")
+            return false
+        }
+        for (adrpOff, _) in refs {
+            if rootHashPredicateAlreadyStubbed(before: adrpOff) {
+                log("  [=] \(name) already returns 0")
+                return true
+            }
+            guard let funcStart = findFunctionStart(adrpOff, maxBack: 0x10000),
+                  funcStart + 8 <= buffer.data.count,
+                  isFunctionPrologue(buffer.readU32(at: funcStart))
+            else { continue }
+            emit(
+                funcStart,
+                ARM64.movW0_0,
+                patchID: "kernel-boot-apfs_seal_broken.hash",
+                virtualAddress: fileOffsetToVA(funcStart),
+                description: "mov w0,#0 [\(name)]",
+            )
+            emit(
+                funcStart + 4,
+                ARM64.ret,
+                patchID: "kernel-boot-apfs_seal_broken.hash_ret",
+                virtualAddress: fileOffsetToVA(funcStart + 4),
+                description: "ret [\(name)]",
+            )
+            return true
+        }
+        log("  [-] function start for \(name) not found")
+        return false
+    }
+
+    private func stringRefs(_ strOff: Int, name: String) -> [(adrpOff: Int, addOff: Int)] {
+        let ranged = findStringRefs(strOff, in: apfsTextRange())
+        if !ranged.isEmpty { return ranged }
+        let all = findStringRefs(strOff)
+        log("  \(name): no refs in the APFS kext; \(all.count) in the whole kernel")
+        return all
     }
 
     /// Which of the boot-log anchors are plaintext in this kernelcache.
@@ -243,23 +274,28 @@ extension KernelPatcher {
     /// (a stack store or `sub sp`) and sitting right after the previous
     /// function. An early `mov w0, #0; ret` inside the body is not that shape.
     private func rootHashPredicateAlreadyStubbed(before adrpOff: Int) -> Bool {
+        stubbedPrologueOffset(before: adrpOff) != nil
+    }
+
+    /// File offset of `mov w0, #0; ret` standing in for a function prologue.
+    private func stubbedPrologueOffset(before adrpOff: Int) -> Int? {
         let count = buffer.data.count
-        guard adrpOff >= 8, adrpOff <= count else { return false }
-        let stop = max(0, adrpOff - 0x8000)
+        guard adrpOff >= 8, adrpOff <= count else { return nil }
+        let stop = max(0, adrpOff - 0x10000)
         var scan = (adrpOff - 4) & ~3
         while scan >= 4, scan > stop, scan + 12 <= count {
             let insn = buffer.readU32(at: scan)
-            if insn == ARM64.pacibspU32 { return false }
+            if insn == ARM64.pacibspU32 { return nil }
             if insn == 0x5280_0000,
                buffer.readU32(at: scan + 4) == ARM64.retU32,
                rootHashPrologueRemainder(buffer.readU32(at: scan + 8)),
                rootHashPrecededByFunctionEnd(scan)
             {
-                return true
+                return scan
             }
             scan -= 4
         }
-        return false
+        return nil
     }
 
     private func rootHashPrecededByFunctionEnd(_ offset: Int) -> Bool {
@@ -299,11 +335,11 @@ extension KernelPatcher {
         _ = patcher.patchApfsRootHashRequired()
         let validated = patcher.patchApfsValidateNode()
         if !patcher.patches.isEmpty { return .patched(patcher.patchedData) }
-        // A predicate that already returns 0 does not stop this panic. Only the
-        // validate-node stub does, and only when its prologue is actually mov/ret.
+        // The hash check is the one that rejects a zeroed node. The outer
+        // function has to keep running.
         if validated { return .alreadyBypassed }
         return .absent(
-            "kernelcache payload is \(macho.count) bytes; authapfs_validate_node was not stubbed (\(patcher.rootHashAnchorReport()))"
+            "kernelcache payload is \(macho.count) bytes; authapfs_validate_node_hash was not stubbed (\(patcher.rootHashAnchorReport()))"
         )
     }
 }

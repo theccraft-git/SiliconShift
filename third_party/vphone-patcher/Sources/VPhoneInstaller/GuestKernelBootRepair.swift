@@ -22,7 +22,7 @@ public enum GuestKernelBootRepair {
             case .updated:
                 return "root-hash bypass: Preboot kernelcache updated"
             case .alreadyBypassed:
-                return "root-hash bypass: authapfs_validate_node already returns 0"
+                return "root-hash bypass: authapfs_validate_node_hash already returns 0"
             case let .notApplicable(reason):
                 return "root-hash bypass: \(reason)"
             case let .failed(reason):
