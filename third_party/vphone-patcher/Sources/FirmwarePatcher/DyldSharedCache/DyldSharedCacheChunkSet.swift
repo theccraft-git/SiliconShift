@@ -613,7 +613,7 @@ public final class DyldSharedCacheChunkSet {
         let mapped: Data? = try stateLock.withLock {
             guard mappedChunks != nil else { return nil }
             if let file = mappedChunks?[url] { return file }
-            let file = try Data(contentsOf: url, options: .alwaysMapped)
+            let file = try mapDyldCacheFile(url)
             mappedChunks?[url] = file
             return file
         }
@@ -659,7 +659,7 @@ public final class DyldSharedCacheChunkSet {
     /// terms of `buffer.startIndex`, which is what makes that safe.
     static func window(over mapping: Mapping, at offset: UInt64, length: Int) throws -> Data {
         guard length > 0 else { return Data() }
-        let file = try Data(contentsOf: mapping.chunkURL, options: .mappedIfSafe)
+        let file = try mapDyldCacheFile(mapping.chunkURL, advice: POSIX_MADV_SEQUENTIAL)
         let lower = file.startIndex + Int(offset)
         guard lower <= file.endIndex else { return Data() }
         let upper = min(file.endIndex, lower + length)

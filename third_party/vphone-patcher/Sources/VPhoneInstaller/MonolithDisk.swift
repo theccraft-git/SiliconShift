@@ -110,7 +110,11 @@ final class MonolithDisk: @unchecked Sendable {
         for name in try source.entries() {
             guard let s = try source.status(name), s.st_mode & S_IFMT == S_IFREG else { continue }
             let file = url.appendingPathComponent(name)
-            try source.readData(name).write(to: file)
+            // A dyld cache's `.symbols` side file is over a gigabyte. Copying it
+            // through one buffer is an allocation the iPad does not have left.
+            if try !source.exportFile(name, to: file) {
+                try source.readData(name).write(to: file)
+            }
             chmod(file.path, s.st_mode & 0o7777 | 0o600)
             stamps[name] = try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date
         }

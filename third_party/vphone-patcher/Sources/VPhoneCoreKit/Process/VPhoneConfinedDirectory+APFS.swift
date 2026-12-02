@@ -77,6 +77,21 @@ extension VPhoneConfinedDirectory {
         return String(cString: buffer)
     }
 
+    /// Uncompressed files are copied a block at a time. A compressed file returns
+    /// false and is left for `readData`, which is what knows how to expand it.
+    func apfsExport(_ node: VPhoneAPFSNode, _ relative: String, _ url: URL) throws -> Bool {
+        node.image.lock.lock(); defer { node.image.lock.unlock() }
+        guard let e = try leaf(node, relative).entry else { throw VPhoneConfinedDirectoryError.missing(relative) }
+        guard e.type == Self.typeFile else { throw VPhoneConfinedDirectoryError.notRegularFile(relative) }
+        guard var inode = node.inode(e.id) else { throw fail(node, "inode \(relative)") }
+        if inode.compressed != 0 { return false }
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o644)
+        guard fd >= 0 else { throw VPhoneConfinedDirectoryError.system(relative, errno) }
+        defer { close(fd) }
+        guard apfs_copy_file(node.volume, &inode, fd) == 0 else { throw fail(node, "copy \(relative)") }
+        return true
+    }
+
     func apfsReadData(_ node: VPhoneAPFSNode, _ relative: String) throws -> Data {
         node.image.lock.lock(); defer { node.image.lock.unlock() }
         guard let e = try leaf(node, relative).entry else { throw VPhoneConfinedDirectoryError.missing(relative) }

@@ -2,6 +2,7 @@
 #include "apfs.h"
 
 #include <compression.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -584,7 +585,7 @@ int apfs_lookup(ApfsVolume *v, const char *path, ApfsInode *out) {
 
 /* ---- data ---- */
 
-typedef struct { ApfsContainer *c; uint8_t *buf; uint64_t size; int err; } ExtentRead;
+typedef struct { ApfsContainer *c; uint8_t *buf; uint64_t size; int err; int fd; } ExtentRead;
 
 static int extent_cb(const uint8_t *k, uint16_t kl, const uint8_t *v, uint16_t vl, void *user) {
     (void)kl;
@@ -597,7 +598,29 @@ static int extent_cb(const uint8_t *k, uint16_t kl, const uint8_t *v, uint16_t v
         if (logical + off >= r->size) break;
         uint64_t n = r->size - (logical + off);
         if (n > r->c->bs) n = r->c->bs;
-        if (!phys) { memset(r->buf + logical + off, 0, n); continue; } /* sparse */
+        if (!phys) { /* sparse */
+            if (r->fd < 0) memset(r->buf + logical + off, 0, n);
+            continue;
+        }
+        if (r->fd >= 0) {
+            uint8_t block[65536];
+            if (n > sizeof block || image_pread(r->c, block, (size_t)n, r->c->base + (phys + off / r->c->bs) * r->c->bs)) {
+                r->err = 1;
+                return 1;
+            }
+            size_t done = 0;
+            while (done < n) {
+                ssize_t w = pwrite(r->fd, block + done, (size_t)n - done, (off_t)(logical + off + done));
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    r->err = 1;
+                    return 1;
+                }
+                if (w == 0) { r->err = 1; return 1; }
+                done += (size_t)w;
+            }
+            continue;
+        }
         if (image_pread(r->c, r->buf + logical + off, n, r->c->base + (phys + off / r->c->bs) * r->c->bs)) {
             r->err = 1;
             return 1;
@@ -629,7 +652,7 @@ static int fext_cb(const uint8_t *k, uint16_t kl, const uint8_t *v, uint16_t vl,
 static int read_stream(ApfsVolume *v, uint64_t stream_id, uint64_t size, uint8_t **out) {
     uint8_t *buf = calloc(1, size ? size : 1);
     if (!buf) return -1;
-    ExtentRead r = {v->c, buf, size, 0};
+    ExtentRead r = {v->c, buf, size, 0, -1};
     int e;
     if (v->fext_root) {
         Tree t = {v->c, v->fext_root, 0, 0, 16, 16, fext_cmp, NULL, 0};
@@ -761,6 +784,23 @@ int apfs_read_file(ApfsVolume *v, const ApfsInode *ino, uint8_t **out, size_t *l
     if (read_stream(v, ino->dstream_id, ino->size, out)) return -1;
     *len = ino->size;
     return 0;
+}
+
+int apfs_copy_file(ApfsVolume *v, const ApfsInode *ino, int fd) {
+    if (ino->compressed) return -1;
+    if (ftruncate(fd, (off_t)ino->size)) return -1;
+    if (!ino->size) return 0;
+    ExtentRead r = {v->c, NULL, ino->size, 0, fd};
+    int e;
+    if (v->fext_root) {
+        Tree t = {v->c, v->fext_root, 0, 0, 16, 16, fext_cmp, NULL, 0};
+        FextKey s = {ino->dstream_id};
+        FextWalk w = {ino->dstream_id, &r};
+        e = tree_walk(&t, &s, fext_cb, &w);
+    } else {
+        e = fs_records(v, ino->dstream_id, APFS_TYPE_FILE_EXTENT, extent_cb, &r);
+    }
+    return (e || r.err) ? -1 : 0;
 }
 
 /* ---- snapshots ---- */

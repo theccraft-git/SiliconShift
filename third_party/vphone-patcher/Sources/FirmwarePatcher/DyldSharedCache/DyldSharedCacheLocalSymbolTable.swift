@@ -26,8 +26,46 @@
 //         uint32_t nlistCount;
 //     };
 
+import Darwin
 import Foundation
 import VPhonePatchKit
+
+/// A cache file as a file-backed `Data`.
+///
+/// `Data(contentsOf: .mappedIfSafe)` is not a map on iPadOS once the file is
+/// about a gigabyte: Foundation declines it and allocates the whole file, and
+/// that allocation fails (`Cannot allocate memory`) after the cryptex copy and
+/// the JIT region are already resident. `mmap` stays a file mapping, so a
+/// lookup pays for the pages it touches.
+func mapDyldCacheFile(_ url: URL, advice: Int32 = POSIX_MADV_RANDOM) throws -> Data {
+    let fd = open(url.path, O_RDONLY | O_CLOEXEC)
+    guard fd >= 0 else {
+        throw DyldSharedCacheError.cacheFileNotMapped(
+            path: url.path, bytes: 0, reason: String(cString: strerror(errno)),
+        )
+    }
+    defer { close(fd) }
+    var info = stat()
+    guard fstat(fd, &info) == 0 else {
+        throw DyldSharedCacheError.cacheFileNotMapped(
+            path: url.path, bytes: 0, reason: String(cString: strerror(errno)),
+        )
+    }
+    guard info.st_size > 0 else {
+        throw DyldSharedCacheError.cacheFileNotMapped(path: url.path, bytes: 0, reason: "the file is empty")
+    }
+    let size = Int(info.st_size)
+    let mapped = mmap(nil, size, PROT_READ, MAP_PRIVATE, fd, 0)
+    guard let base = mapped, base != MAP_FAILED else {
+        throw DyldSharedCacheError.cacheFileNotMapped(
+            path: url.path,
+            bytes: size,
+            reason: String(cString: strerror(errno)),
+        )
+    }
+    _ = posix_madvise(base, size, advice)
+    return Data(bytesNoCopy: base, count: size, deallocator: .unmap)
+}
 
 /// Reader over `dyld_shared_cache_<arch>.symbols`.
 public struct DyldSharedCacheLocalSymbolTable: Sendable {
@@ -50,10 +88,14 @@ public struct DyldSharedCacheLocalSymbolTable: Sendable {
     /// `DyldSharedCacheSymbolResolver` cost well over a gigabyte of resident memory, and a
     /// test run that builds several in parallel took the machine down with it.
     ///
-    /// `.mappedIfSafe` costs address space instead. Pages fault in only where a
-    /// lookup actually touches them, the kernel evicts them again under
-    /// pressure, and nothing is ever copied — a symbol lookup reads a few
-    /// hundred kilobytes of a 1.17 GB file and that is what it pays for.
+    /// `Data(contentsOf: .mappedIfSafe)` is not a substitute on iPadOS: for a
+    /// file this size Foundation declines the map and allocates the whole
+    /// thing, and that allocation fails (`Cannot allocate memory`) once the
+    /// cryptex copy and the JIT region are already resident. `mmap` itself
+    /// stays a file mapping. Pages fault in only where a lookup actually
+    /// touches them, the kernel evicts them again under pressure, and nothing
+    /// is ever copied — a symbol lookup reads a few hundred kilobytes of a
+    /// 1.17 GB file and that is what it pays for.
     ///
     /// The two tables are held as OFFSET RANGES into this one mapping rather
     /// than as sliced `Data`s. That is not a style choice: `loadLE(_:at:)`
@@ -75,7 +117,7 @@ public struct DyldSharedCacheLocalSymbolTable: Sendable {
 
     public init(url: URL) throws {
         self.url = url
-        let file = try Data(contentsOf: url, options: .mappedIfSafe)
+        let file = try mapDyldCacheFile(url)
         self.file = file
 
         guard file.count >= 0x50,

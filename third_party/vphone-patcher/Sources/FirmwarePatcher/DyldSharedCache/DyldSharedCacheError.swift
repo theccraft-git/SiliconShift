@@ -30,6 +30,10 @@ public enum DyldSharedCacheError: Error, CustomStringConvertible, Sendable {
     /// beside the cache. Distinct from `symbolNotFound`: there is nothing to
     /// look in, so "not found" would be a lie.
     case localSymbolsMissing(path: String)
+    /// A cache file could not be mapped. On iPadOS `Data(contentsOf:)` turns a
+    /// refused map of a gigabyte-sized file into an allocation, which fails
+    /// with `Cannot allocate memory`; this is the error from mapping it directly.
+    case cacheFileNotMapped(path: String, bytes: Int, reason: String)
     /// A symbol lookup came back empty.
     case symbolNotFound(symbol: String, image: String?)
     /// An image path is not in the cache's image list.
@@ -61,6 +65,8 @@ public enum DyldSharedCacheError: Error, CustomStringConvertible, Sendable {
             "\(path) does not start with a dyld cache header"
         case let .localSymbolsMissing(path):
             "The cache's local symbol table is missing: \(path)"
+        case let .cacheFileNotMapped(path, bytes, reason):
+            "Could not map \(path) (\(bytes) bytes): \(reason)"
         case let .symbolNotFound(symbol, image):
             if let image {
                 "Symbol \(symbol) not found in \(image)"

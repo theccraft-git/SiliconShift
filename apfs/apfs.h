@@ -54,6 +54,9 @@ int apfs_readdir(ApfsVolume *v, uint64_t dir, int (*cb)(const ApfsDirEntry *e, v
 int apfs_lookup(ApfsVolume *v, const char *path, ApfsInode *out);
 /* A file's contents (decompressed if it is compressed). *out is malloc'd. */
 int apfs_read_file(ApfsVolume *v, const ApfsInode *ino, uint8_t **out, size_t *len);
+/* An uncompressed file, written to fd in block-sized pieces (the file is not held in memory).
+   -1 when the file is compressed: the caller reads it with apfs_read_file. */
+int apfs_copy_file(ApfsVolume *v, const ApfsInode *ino, int fd);
 /* An extended attribute's value. */
 int apfs_xattr(ApfsVolume *v, uint64_t id, const char *name, uint8_t **out, size_t *len);
 

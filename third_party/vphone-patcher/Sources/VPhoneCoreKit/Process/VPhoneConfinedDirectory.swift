@@ -358,6 +358,19 @@ public final class VPhoneConfinedDirectory: Sendable {
         return opened
     }
 
+    /// Write `relative` to `url` in pieces, so a gigabyte-sized cache file is not
+    /// held in memory. Returns false when the image stores the file compressed;
+    /// the caller then uses `readData`.
+    public func exportFile(_ relative: String, to url: URL) throws -> Bool {
+        if let apfs { return try apfsExport(apfs, relative, url) }
+        let file = try openRegularFile(relative)
+        let out = open(url.path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o644)
+        guard out >= 0 else { throw VPhoneConfinedDirectoryError.system(relative, errno) }
+        defer { close(out) }
+        try Self.copyContents(from: file.descriptor, to: out, path: relative)
+        return true
+    }
+
     public func readData(_ relative: String) throws -> Data {
         if let apfs { return try apfsReadData(apfs, relative) }
         let file = try openRegularFile(relative)
