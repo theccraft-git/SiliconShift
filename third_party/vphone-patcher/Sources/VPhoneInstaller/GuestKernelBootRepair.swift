@@ -6,7 +6,6 @@
 // keeping its personalized manifest, lets the next start use the stub without
 // another restore.
 
-import CryptoKit
 import Foundation
 import FirmwarePatcher
 import VPhoneCoreKit
@@ -23,7 +22,7 @@ public enum GuestKernelBootRepair {
             case .updated:
                 return "root-hash bypass: Preboot kernelcache updated"
             case .alreadyBypassed:
-                return "root-hash bypass: kernel already skips root-hash authentication"
+                return "root-hash bypass: authapfs_validate_node already returns 0"
             case let .notApplicable(reason):
                 return "root-hash bypass: \(reason)"
             case let .failed(reason):
@@ -56,23 +55,19 @@ public enum GuestKernelBootRepair {
         guard let kernel = try load(disk) else {
             return .notApplicable("no Preboot kernelcache")
         }
-        let current = digest(kernel.bytes)
-        if remembered(disk, matches: current) {
-            return .alreadyBypassed
-        }
+        // Always parse. A sidecar of the file's hash used to report "already
+        // skips" for a kernel that still panics in authapfs_validate_node.
         print("[monolith] Preboot kernelcache \(kernel.bytes.count) bytes on \(kernel.volume)")
         switch try CustomFirmwarePostRestoreDeviceTree.kernelcacheBypassingRootHashAuthentication(kernel.bytes) {
         case let .absent(detail):
             return .notApplicable(detail)
         case .alreadyBypassed:
-            remember(disk, digest: current)
             return .alreadyBypassed
         case let .patched(updated):
             let image = try VPhoneAPFSImage(disk, writable: true)
             let volume = try image.volume(named: kernel.volume)
             try volume.writeFile(kernel.path, contents: updated, mode: kernel.mode, owner: (kernel.uid, kernel.gid))
             try image.commit()
-            remember(disk, digest: digest(updated))
             return .updated
         }
     }
@@ -97,22 +92,5 @@ public enum GuestKernelBootRepair {
             }
         }
         return nil
-    }
-
-    private static func noteURL(_ disk: URL) -> URL {
-        disk.deletingLastPathComponent().appendingPathComponent("root-hash-bypass")
-    }
-
-    private static func digest(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
-
-    private static func remembered(_ disk: URL, matches digest: String) -> Bool {
-        guard let text = try? String(contentsOf: noteURL(disk), encoding: .utf8) else { return false }
-        return text.trimmingCharacters(in: .whitespacesAndNewlines) == digest
-    }
-
-    private static func remember(_ disk: URL, digest: String) {
-        try? digest.write(to: noteURL(disk), atomically: true, encoding: .utf8)
     }
 }
