@@ -93,6 +93,127 @@ void hv_raise_sync(HvCpu *cpu, uint32_t ec, uint32_t iss, uint64_t far, uint64_t
     hv_take_exception(cpu, HV_EXC_SYNC, ec << 26 | 1u << 25 | (iss & 0x1ffffff), far, set_far, pc);
 }
 
+/* Reads `n` bytes at kernel virtual address `va`, one at a time like the
+   backtrace above, so a string or an argument may cross a page edge. */
+static int hv_read_kva(HvCpu *cpu, uint64_t va, void *dst, unsigned n) {
+    uint8_t *out = dst;
+    for (unsigned i = 0; i < n; i++) {
+        uint64_t pa;
+        if (hv_mmu_access(cpu, va + i, HV_ACC_READ, 1, &pa) || hv_phys_read(cpu->m, pa, &out[i], 1)) return -1;
+    }
+    return 0;
+}
+
+/* A C string at `va`, printable bytes only. -1 when not even one byte reads. */
+static int hv_read_kstr(HvCpu *cpu, uint64_t va, char *dst, unsigned cap) {
+    unsigned n = 0;
+    if (!va || cap < 2) return -1;
+    while (n + 1 < cap) {
+        char c;
+        if (hv_read_kva(cpu, va + n, &c, 1) || !c) break;
+        dst[n++] = (c == '\n' || c == '\t' || (c >= 32 && c < 127)) ? c : '?';
+    }
+    dst[n] = 0;
+    return n ? 0 : -1;
+}
+
+static uint64_t hv_next_arg(HvCpu *cpu, uint64_t *ap) {
+    uint64_t v = 0;
+    if (hv_read_kva(cpu, *ap, &v, 8)) v = 0;
+    *ap += 8; /* variadic arguments are eight-byte stack slots on this ABI */
+    return v;
+}
+
+/* printf over guest memory: `fmt` is the kernel's panic format, `ap` the
+   address of its first variadic argument. Only what a panic format uses. */
+static void hv_format_panic(HvCpu *cpu, const char *fmt, uint64_t ap, char *out, size_t cap) {
+    size_t len = 0;
+    for (const char *f = fmt; *f && len + 1 < cap; f++) {
+        if (*f != '%') { out[len++] = *f; continue; }
+        char spec[40];
+        int sn = 0;
+        spec[sn++] = '%';
+        f++;
+        while (*f && strchr("-+ #0", *f) && sn < 8) spec[sn++] = *f++;
+        if (*f == '*') { sn += snprintf(spec + sn, sizeof spec - (size_t)sn, "%d", (int)hv_next_arg(cpu, &ap)); f++; }
+        else while (*f >= '0' && *f <= '9' && sn < 16) spec[sn++] = *f++;
+        if (*f == '.') {
+            spec[sn++] = *f++;
+            if (*f == '*') { sn += snprintf(spec + sn, sizeof spec - (size_t)sn, "%d", (int)hv_next_arg(cpu, &ap)); f++; }
+            else while (*f >= '0' && *f <= '9' && sn < 24) spec[sn++] = *f++;
+        }
+        int wide = 0;
+        while (*f && strchr("hlzjtqL", *f)) { if (*f != 'h') wide = 1; f++; }
+        char tmp[300];
+        int w = 0;
+        switch (*f) {
+        case 'd': case 'i': {
+            uint64_t a = hv_next_arg(cpu, &ap);
+            memcpy(spec + sn, "lld", 4);
+            w = snprintf(tmp, sizeof tmp, spec, wide ? (long long)a : (long long)(int32_t)a);
+            break;
+        }
+        case 'u': case 'x': case 'X': case 'o': {
+            uint64_t a = hv_next_arg(cpu, &ap);
+            spec[sn++] = 'l'; spec[sn++] = 'l'; spec[sn++] = *f; spec[sn] = 0;
+            w = snprintf(tmp, sizeof tmp, spec, wide ? (unsigned long long)a : (unsigned long long)(uint32_t)a);
+            break;
+        }
+        case 'p': w = snprintf(tmp, sizeof tmp, "0x%llx", (unsigned long long)hv_next_arg(cpu, &ap)); break;
+        case 'c': w = snprintf(tmp, sizeof tmp, "%c", (char)hv_next_arg(cpu, &ap)); break;
+        case 's': {
+            uint64_t a = hv_next_arg(cpu, &ap);
+            char str[256];
+            if (!a) w = snprintf(tmp, sizeof tmp, "(null)");
+            else if (hv_read_kstr(cpu, a, str, sizeof str)) w = snprintf(tmp, sizeof tmp, "<unreadable 0x%llx>", (unsigned long long)a);
+            else {
+                spec[sn++] = 's'; spec[sn] = 0;
+                w = snprintf(tmp, sizeof tmp, spec, str);
+            }
+            break;
+        }
+        case '%': w = snprintf(tmp, sizeof tmp, "%%"); break;
+        case 0: f--; w = snprintf(tmp, sizeof tmp, "%%"); break;
+        default: w = snprintf(tmp, sizeof tmp, "%%?%c(0x%llx)", *f, (unsigned long long)hv_next_arg(cpu, &ap)); break;
+        }
+        if (w < 0) continue;
+        if ((size_t)w >= sizeof tmp) w = (int)sizeof tmp - 1;
+        if ((size_t)w > cap - len - 1) w = (int)(cap - len - 1);
+        memcpy(out + len, tmp, (size_t)w);
+        len += (size_t)w;
+    }
+    out[len] = 0;
+}
+
+/* DebuggerTrapWithState(op, message, panic_str, va_list *panic_args, ...) has
+   made the call, so x0..x3 are those four arguments. The format and its
+   arguments are read from the guest: the text need not be in RAM in a form
+   the scan below can find, and the format alone usually names the failure. */
+static void hv_report_panic_arguments(HvCpu *cpu) {
+    char msg[256], fmt[512], text[2400];
+    if (!hv_read_kstr(cpu, cpu->x[1], msg, sizeof msg))
+        fprintf(stderr, "hengevm: panic message: %s\n", msg);
+    if (hv_read_kstr(cpu, cpu->x[2], fmt, sizeof fmt)) {
+        fprintf(stderr, "hengevm: panic format at %llx is unreadable\n", (unsigned long long)cpu->x[2]);
+        return;
+    }
+    /* x3 is a va_list *: a pointer to a stack slot that holds the address of
+       the next argument. A value near x3 is that slot; anything else is taken
+       as the argument area itself. */
+    uint64_t ap = cpu->x[3], slot = 0;
+    if (!hv_read_kva(cpu, ap, &slot, 8) && !(slot & 7) && slot > ap - 0x4000 && slot < ap + 0x4000) ap = slot;
+    hv_format_panic(cpu, fmt, ap, text, sizeof text);
+    fprintf(stderr, "hengevm: panic text: %s\n", text);
+    fprintf(stderr, "hengevm: panic format: %s\n", fmt);
+    fprintf(stderr, "hengevm: panic args at %llx:", (unsigned long long)ap);
+    for (int i = 0; i < 8; i++) {
+        uint64_t v;
+        if (hv_read_kva(cpu, ap + (uint64_t)i * 8, &v, 8)) break;
+        fprintf(stderr, " %llx", (unsigned long long)v);
+    }
+    fprintf(stderr, "\n");
+}
+
 /* A real panic ends in DebuggerCall, which executes `.long 0xe7ffdeff`
    (TRAP_DEBUGGER) and then returns into the panic loop. The text has to be
    taken from RAM here, before the machine stops. */
