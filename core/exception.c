@@ -190,7 +190,7 @@ static void hv_format_panic(HvCpu *cpu, const char *fmt, uint64_t ap, char *out,
    arguments are read from the guest: the text need not be in RAM in a form
    the scan below can find, and the format alone usually names the failure. */
 static void hv_report_panic_arguments(HvCpu *cpu) {
-    char msg[256], fmt[512], text[2400];
+    char msg[256], fmt[2048], text[4096];
     if (!hv_read_kstr(cpu, cpu->x[1], msg, sizeof msg))
         fprintf(stderr, "hengevm: panic message: %s\n", msg);
     if (hv_read_kstr(cpu, cpu->x[2], fmt, sizeof fmt)) {
@@ -206,17 +206,31 @@ static void hv_report_panic_arguments(HvCpu *cpu) {
     fprintf(stderr, "hengevm: panic text: %s\n", text);
     fprintf(stderr, "hengevm: panic format: %s\n", fmt);
     fprintf(stderr, "hengevm: panic args at %llx:", (unsigned long long)ap);
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 48; i++) {
         uint64_t v;
         if (hv_read_kva(cpu, ap + (uint64_t)i * 8, &v, 8)) break;
         fprintf(stderr, " %llx", (unsigned long long)v);
     }
     fprintf(stderr, "\n");
+    /* The faulting pc is the second argument ("%s at pc 0x..."). Show the code
+       around it: with the registers above, the instruction that faulted gives
+       the address it touched. Word 9 is the one at pc. */
+    uint64_t pcv = 0;
+    if (!hv_read_kva(cpu, ap + 8, &pcv, 8) && (pcv >> 40) == 0xfffffe) {
+        fprintf(stderr, "hengevm: code from pc-0x20 (pc %llx):", (unsigned long long)pcv);
+        for (int i = -8; i < 8; i++) {
+            uint32_t insn;
+            uint64_t pa;
+            if (hv_mmu_access(cpu, pcv + (uint64_t)(int64_t)i * 4, HV_ACC_EXEC, 1, &pa) || hv_phys_read(cpu->m, pa, &insn, 4)) break;
+            fprintf(stderr, " %08x", insn);
+        }
+        fprintf(stderr, "\n");
+    }
 }
 
 /* A real panic ends in DebuggerCall, which executes `.long 0xe7ffdeff`
    (TRAP_DEBUGGER) and then returns into the panic loop. The text has to be
-   taken from RAM here, before the machine stops. */
+   taken from the guest here, before the machine stops. */
 static void hv_report_kernel_panic(HvCpu *cpu) {
     hv_report_panic_arguments(cpu);
     /* The message may spell the panic differently ("panic(cpu N: ...", "panic: ...",
