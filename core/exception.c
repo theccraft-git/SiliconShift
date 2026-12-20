@@ -218,6 +218,7 @@ static void hv_report_panic_arguments(HvCpu *cpu) {
    (TRAP_DEBUGGER) and then returns into the panic loop. The text has to be
    taken from RAM here, before the machine stops. */
 static void hv_report_kernel_panic(HvCpu *cpu) {
+    hv_report_panic_arguments(cpu);
     /* The message may spell the panic differently ("panic(cpu N: ...", "panic: ...",
        "Panic(cpu N: ..."), and the reason text follows the spelling, so try the
        spellings and any line long enough to be one. */
