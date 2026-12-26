@@ -302,8 +302,8 @@ struct SessionView: View {
                 fillsPhone = true
                 toolsY = 0
                 pad = .zero
-            } else if platform == .iOS {
-                // The iPhone panel, narrowed so its toolbar and hardware buttons still fit under it.
+            } else if platform == .iOS || platform == .iPad {
+                // The phone or iPad panel, narrowed so its toolbar and hardware buttons still fit under it.
                 let view = SiliconShift.iPhonePortraitViewport(
                     fullWidth: Double(full.width), fullHeight: Double(full.height),
                     insetTop: Double(insets.top), insetBottom: Double(insets.bottom), aspect: Double(aspect), typing: typing)
@@ -386,6 +386,14 @@ struct SessionView: View {
                 DeviceButton(symbol: "speaker.plus", label: "Volume +", button: 2)
                 Rectangle().fill(Desk.hairline).frame(width: 0.5)
                 DeviceButton(symbol: "speaker.minus", label: "Volume −", button: 3)
+                if mac.guestProductType == "iPhone19,4" {
+                    Rectangle().fill(Desk.hairline).frame(width: 0.5)
+                    FoldButton(symbol: "rectangle.portrait", label: "Closed", position: "closed")
+                    Rectangle().fill(Desk.hairline).frame(width: 0.5)
+                    FoldButton(symbol: "book", label: "Book", position: "book")
+                    Rectangle().fill(Desk.hairline).frame(width: 0.5)
+                    FoldButton(symbol: "rectangle.split.2x1", label: "Open", position: "open")
+                }
             case .homeView:
                 DeviceButton(symbol: "house", label: "Home", button: 0)
                 Rectangle().fill(Desk.hairline).frame(width: 0.5)

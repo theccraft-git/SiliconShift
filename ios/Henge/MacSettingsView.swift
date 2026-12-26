@@ -52,8 +52,9 @@ struct MacSettingsView: View {
                 .padding(.vertical, 10)
                 .deskCard()
 
-                if mac.isResearch && SiliconShift.platform(productType: mac.guestProductType, width: mac.screen.width, height: mac.screen.height, research: true) == .iOS {
-                    // An iPhone guest: its own resolution, or half of it each way (a quarter of the pixels to draw).
+                let guest = SiliconShift.platform(productType: mac.guestProductType, width: mac.screen.width, height: mac.screen.height, research: true)
+                if mac.isResearch && (guest == .iOS || guest == .iPad) {
+                    // An iPhone or iPad guest: its own resolution, or half of it each way (a quarter of the pixels to draw).
                     DeskHeading("Screen")
                     VStack(alignment: .leading, spacing: 12) {
                         Picker("Screen", selection: Binding(get: { mac.screen.width >= 1000 ? "full" : "half" }, set: { choice in

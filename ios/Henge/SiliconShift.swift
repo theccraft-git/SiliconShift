@@ -2,9 +2,10 @@ import Foundation
 
 /// SiliconShift is the app's registry of Apple guests that install on the phone
 /// through cloudOS and vphone. HomePod and HomeView are the pattern; iOS is the
-/// phone guest. Apple Watch and Apple TV install the same way. iPadOS stays out.
+/// phone guest. Apple Watch, Apple TV and iPad install the same way.
 enum SiliconPlatform: String, Codable, Equatable {
     case iOS
+    case iPad
     case homePod
     case homeView
     case appleTV
@@ -83,6 +84,36 @@ enum SiliconShift {
         storageGB: 28
     )
 
+    /// iPhone Duo (V68AP): the cover panel is 1398×2034 at 460 ppi, 3×.
+    /// The userland is iOS 27.1 or 27.2, patched with the same `standard`
+    /// preset as the iPhone 16. Opening the guest lights the inner display
+    /// on that same panel.
+    static let iPhoneDuo = SiliconTarget(
+        platform: .iOS,
+        productType: "iPhone19,4",
+        title: "iPhone Duo",
+        symbol: "iphone",
+        preset: "standard",
+        ramMB: 4096,
+        note: "Beta: touch the screen. Home, the side button and volume are under it. Closed, Book and Open fold the guest. The first start takes several minutes.",
+        screen: SiliconScreen(width: 1398, height: 2034, pixelsPerInch: 460, scale: 3),
+        storageGB: 32
+    )
+
+    /// iPad mini (A17 Pro), J410AP: 1488×2266 at 326 ppi, 2×. The userland is
+    /// that iPad's IPSW, patched with the same `standard` preset as the iPhone.
+    static let iPad = SiliconTarget(
+        platform: .iPad,
+        productType: "iPad16,1",
+        title: "iPad",
+        symbol: "ipad",
+        preset: "standard",
+        ramMB: 4096,
+        note: "Beta: touch the screen. Home, the side button and volume are under it. The first start takes several minutes.",
+        screen: SiliconScreen(width: 1488, height: 2266, pixelsPerInch: 326, scale: 2),
+        storageGB: 32
+    )
+
     static let homePodMini = SiliconTarget(
         platform: .homePod,
         productType: "AudioAccessory5,1",
@@ -138,7 +169,7 @@ enum SiliconShift {
     )
 
     /// Install-tab order.
-    static let installCatalog: [SiliconTarget] = [homePodMini, homeView, appleTV, iPhone, watch]
+    static let installCatalog: [SiliconTarget] = [homePodMini, homeView, appleTV, iPhone, iPhoneDuo, iPad, watch]
 
     static func target(productType: String?) -> SiliconTarget? {
         guard let productType else { return nil }
@@ -192,6 +223,7 @@ enum SiliconShift {
         if let known = target(productType: productType) { return known.platform }
         if let productType {
             if productType.hasPrefix("iPhone") { return .iOS }
+            if productType.hasPrefix("iPad") { return .iPad }
             if productType.hasPrefix("AudioAccessory") { return .homePod }
             if productType.hasPrefix("HomeAccessory") { return .homeView }
             if productType.hasPrefix("AppleTV") { return .appleTV }
@@ -208,16 +240,19 @@ enum SiliconShift {
     static func presentation(productType: String?, width: Int, height: Int, research: Bool) -> SiliconPresentation {
         let identified = target(productType: productType) != nil
             || (productType?.hasPrefix("iPhone") ?? false)
+            || (productType?.hasPrefix("iPad") ?? false)
             || (productType?.hasPrefix("AudioAccessory") ?? false)
             || (productType?.hasPrefix("HomeAccessory") ?? false)
             || (productType?.hasPrefix("AppleTV") ?? false)
             || (productType?.hasPrefix("Watch") ?? false)
         let kind = platform(productType: productType, width: width, height: height, research: research)
+        let density = target(productType: productType).map { Double($0.screen.pixelsPerInch) }
+            ?? pixelsPerInch(platform: kind, width: width, height: height)
         return SiliconPresentation(
             platform: kind,
             surface: surface(platform: kind, research: research),
             controls: controls(platform: kind, research: research, width: width, identified: identified),
-            pixelsPerInch: pixelsPerInch(platform: kind, width: width, height: height),
+            pixelsPerInch: density,
             identified: identified
         )
     }
@@ -233,7 +268,7 @@ enum SiliconShift {
     static func controls(platform: SiliconPlatform, research: Bool, width: Int, identified: Bool) -> SiliconControls {
         guard research else { return .trackpad }
         switch platform {
-        case .iOS: return .phone
+        case .iOS, .iPad: return .phone
         case .homePod: return .none
         case .homeView: return .homeView
         case .watch: return .watch
@@ -248,6 +283,7 @@ enum SiliconShift {
     static func pixelsPerInch(platform: SiliconPlatform, width: Int, height: Int) -> Double {
         switch platform {
         case .iOS: return 460
+        case .iPad: return 326
         case .homePod, .homeView: return 72
         case .watch: return 326
         case .appleTV: return width >= 3000 ? 144 : 72

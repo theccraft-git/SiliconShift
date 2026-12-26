@@ -108,6 +108,37 @@ struct DeviceButton: View {
     }
 }
 
+/// Folds an iPhone Duo guest through its agent. The guest sweeps the hinge
+/// and, when it opens, draws the inner display on the same panel.
+struct FoldButton: View {
+    let symbol: String
+    let label: String
+    let position: String
+    @State private var busy = false
+
+    var body: some View {
+        Button {
+            guard !busy else { return }
+            busy = true
+            Task {
+                _ = await GuestAgent.setFold(position)
+                busy = false
+            }
+        } label: {
+            VStack(spacing: 6) {
+                Image(systemName: symbol).font(.system(size: 22, weight: .medium))
+                Text(label).font(.system(size: 12))
+            }
+            .foregroundStyle(busy ? Desk.accentLight : .white)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
+        .accessibilityLabel(label)
+    }
+}
+
 /// The Digital Crown: drag up or down on it to turn it, one detent every few points with a click
 /// of the Taptic Engine for each (faster turns click faster, as the real crown does); tap or hold it
 /// to press it (Home).

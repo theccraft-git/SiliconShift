@@ -11,14 +11,23 @@ struct SiliconShiftTests {
         precondition(phone.screen == SiliconScreen(width: 1179, height: 2556, pixelsPerInch: 460, scale: 3))
         precondition(phone.ramMB == 4096)
 
+        let duo = SiliconShift.iPhoneDuo
+        precondition(duo.platform == .iOS)
+        precondition(duo.productType == "iPhone19,4")
+        precondition(duo.preset == "standard")
+        precondition(duo.available)
+        precondition(duo.screen == SiliconScreen(width: 1398, height: 2034, pixelsPerInch: 460, scale: 3))
+        precondition(duo.ramMB == 4096)
+
         let offered = SiliconShift.installCatalog.filter(\.available).map(\.platform)
-        precondition(offered == [.homePod, .homeView, .iOS])
+        precondition(offered == [.homePod, .homeView, .appleTV, .iOS, .iOS, .iPad, .watch])
         precondition(SiliconShift.homePodMini.preset == "homepod-mini")
         precondition(SiliconShift.homeView.preset == "homeview")
-        precondition(!SiliconShift.appleTV.available)
-        precondition(!SiliconShift.watch.available)
+        precondition(SiliconShift.appleTV.available)
+        precondition(SiliconShift.watch.available)
         precondition(SiliconShift.target(productType: "iPhone17,3")?.platform == .iOS)
-        precondition(SiliconShift.target(productType: "iPad16,1") == nil)
+        precondition(SiliconShift.target(productType: "iPhone19,4")?.title == "iPhone Duo")
+        precondition(SiliconShift.target(productType: "iPad16,1")?.platform == .iPad)
 
         let installed = SiliconShift.presentation(productType: "iPhone17,3", width: 1179, height: 2556, research: true)
         precondition(installed.platform == .iOS)
@@ -38,6 +47,21 @@ struct SiliconShiftTests {
         // A Pro Max is wider than the old television cutoff and is still a phone.
         let proMax = SiliconShift.presentation(productType: "iPhone17,2", width: 1320, height: 2868, research: true)
         precondition(proMax.platform == .iOS && proMax.controls == .phone && proMax.surface == .touch)
+
+        let folded = SiliconShift.presentation(productType: "iPhone19,4", width: 1398, height: 2034, research: true)
+        precondition(folded.platform == .iOS && folded.controls == .phone && folded.surface == .touch)
+        precondition(folded.pixelsPerInch == 460 && folded.identified)
+        let duoHalf = SiliconShift.phoneResolution(native: duo.screen, half: true)
+        precondition(duoHalf == (699, 1017))
+
+        let pad = SiliconShift.iPad
+        precondition(pad.productType == "iPad16,1" && pad.preset == "standard" && pad.available)
+        precondition(pad.screen == SiliconScreen(width: 1488, height: 2266, pixelsPerInch: 326, scale: 2))
+        let padShown = SiliconShift.presentation(productType: "iPad16,1", width: 1488, height: 2266, research: true)
+        precondition(padShown.platform == .iPad && padShown.controls == .phone && padShown.surface == .touch)
+        precondition(padShown.pixelsPerInch == 326 && padShown.identified)
+        let padHalf = SiliconShift.presentation(productType: "iPad16,1", width: 744, height: 1133, research: true)
+        precondition(padHalf.platform == .iPad && padHalf.pixelsPerInch == 326)
 
         let pod = SiliconShift.presentation(productType: "AudioAccessory5,1", width: 320, height: 320, research: true)
         precondition(pod.platform == .homePod && pod.surface == .homePodCap && pod.controls == .none)
@@ -75,6 +99,6 @@ struct SiliconShiftTests {
         precondition(mm == UInt32(1179.0 * 25.4 / 460.0 + 0.5))
         precondition(SiliconShift.displayMillimeters(pixels: 0, pixelsPerInch: 460) == 0)
 
-        print("SiliconShift: iOS, HomePod and HomeView checks passed")
+        print("SiliconShift: iOS, iPhone Duo, HomePod and HomeView checks passed")
     }
 }

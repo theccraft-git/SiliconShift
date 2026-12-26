@@ -65,6 +65,14 @@ enum GuestAgent {
         return (try? check(data, response)) != nil
     }
 
+    /// Folds an iPhone Duo guest. `position` is closed, book or open.
+    static func setFold(_ position: String) async -> Bool {
+        connect()
+        let result = await rpc("display.posture", ["position": position], timeout: 20)
+        HengeLog.log("agent", "fold \(position): \(result.map { "\($0)" } ?? "no answer")")
+        return result != nil
+    }
+
     /// Copies an .ipa into the guest and installs it.
     static func install(ipa: URL, progress: @escaping (String) -> Void) async throws {
         connect()
