@@ -773,6 +773,26 @@ enum KernelCollectionLinker {
 
         try retargetCode(&file, item: item, base: base)
         try retargetSymbols(&file, item: item, base: base)
+        // Extraction clears kmod_info.address and size so kmutil can fill them.
+        // The in-process link has to write the placed header and executable size
+        // itself: the restore kernel reads that address as the kext Mach-O header
+        // before load fills a zero, and a zero leaves corecrypto unstarted.
+        if image.identifier != "com.apple.kernel",
+           let kmod = image.symbols.first(where: { $0.name == "_kmod_info" && $0.isDefinedInSection && $0.value != 0 }),
+           let placedKmod = remap(kmod.value, in: item),
+           let text = item.segments.first(where: { $0.name == "__TEXT" })
+        {
+            guard placedKmod >= base, let kmodOffset = Int(exactly: placedKmod - base),
+                  kmodOffset + 0xA8 <= file.count
+            else {
+                throw PatcherError.invalidFormat("\(image.identifier) kmod_info is outside the collection")
+            }
+            guard let size = UInt32(exactly: text.memorySize) else {
+                throw PatcherError.invalidFormat("\(image.identifier) executable size does not fit")
+            }
+            file.setLE(item.entryAddress, at: kmodOffset + 0x9C)
+            file.setLE(size, at: kmodOffset + 0xA4)
+        }
 
         for (address, rebase) in image.rebases {
             guard let placedAddress = remap(address, in: item) else {
@@ -837,7 +857,7 @@ enum KernelCollectionLinker {
         case KDKMachO.lcDysymtab:
             for field in [32, 40, 48, 56, 64, 72] { bump(field) }
         case KDKMachO.lcDyldChainedFixups, KDKMachO.lcFunctionStarts, KDKMachO.lcDataInCode,
-             KDKMachO.lcDyldExportsTrie, KDKMachO.lcCodeSignature:
+             KDKMachO.lcDyldExportsTrie, KDKMachO.lcCodeSignature, KDKMachO.lcSegmentSplitInfo:
             bump(8)
         default: break
         }
@@ -1355,6 +1375,14 @@ enum KernelCollectionLinker {
             let loaded = try KDKImage(entry: entry, in: image)
             guard loaded.segments.contains(where: { kmod >= $0.address && kmod < $0.address + $0.memorySize }) else {
                 throw PatcherError.invalidFormat("\(identifier) _PrelinkKmodInfo is outside the kext")
+            }
+            guard kmod >= base, let kmodOffset = Int(exactly: kmod - base), kmodOffset + 0xA8 <= image.bytes.count else {
+                throw PatcherError.invalidFormat("\(identifier) _PrelinkKmodInfo is outside the collection")
+            }
+            let recorded = try image.bytes.u64(kmodOffset + 0x9C)
+            let recordedSize = try image.bytes.u32(kmodOffset + 0xA4)
+            guard recorded == entry.address, recordedSize != 0 else {
+                throw PatcherError.invalidFormat("\(identifier) kmod_info address or size was not filled")
             }
         }
         for item in image.entries {
