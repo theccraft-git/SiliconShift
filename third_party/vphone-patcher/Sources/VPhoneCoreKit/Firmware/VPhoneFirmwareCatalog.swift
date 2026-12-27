@@ -30,10 +30,13 @@ public struct VPhoneFirmwarePairing: Sendable, Equatable {
 
 public extension VPhoneFirmwarePairing {
     /// The release's own cloudOS, where the research board stands in for
-    /// vphone600, or nil when there is none. iPhone only: no other guest has run
-    /// on the research board.
+    /// vphone600: the newest of its major version that is not newer. Nil when
+    /// there is none. iPhone only: every other guest has just the one cloudOS
+    /// recommended for it.
     var matchingCloudOS: VPhoneCloudOSOption? {
-        guard device == VPhoneFirmwareCatalog.device, let version = iosName.split(separator: " ").last else { return nil }
+        guard VPhoneGuestDevice.named(device)?.family == .iPhone,
+              let version = iosName.split(separator: " ").last
+        else { return nil }
         return VPhoneFirmwareCatalog.researchBoardCloudOS(forVersion: String(version))
     }
 }
@@ -50,9 +53,9 @@ public struct VPhoneCloudOSOption: Sendable, Equatable {
 
 // MARK: - VPhoneOTARelease
 
-/// A full OTA update for a device Apple ships no IPSW for. `fw prepare`
+/// A full OTA update for a release without its own IPSW. `fw prepare`
 /// restores the base device's IPSW of `baseVersion` and takes this device's
-/// device tree and userland from the OTA (`VPhoneGuestDevice.restoreBase`).
+/// device tree and userland from the OTA (`VPhoneGuestDevice.otaRestoreBase`).
 public struct VPhoneOTARelease: Sendable, Equatable {
     public let productType: String
     public let version: String
@@ -157,6 +160,9 @@ public enum VPhoneFirmwareCatalog {
     static let cloud262 = "https://updates.cdn-apple.com/private-cloud-compute/0cb00f22e0f7a8b33995b49b2bdca77f781ed6093a09c570ac21b0f012bab908"
     static let cloud263 = "https://updates.cdn-apple.com/private-cloud-compute/edc92b58ab7e2f207a6407fd0a0e1a60f7d43bf9d93325bf6d3db3e154ee5525"
     static let cloud264 = "https://updates.cdn-apple.com/private-cloud-compute/c0ecdb4b310cf5239ab2b248dd3098eec297dc5aa3bbe6ada27273262b0b8b64"
+    // cloud272 is the 27.2 seed (24B115) research board cloudOS. Its kernel registers
+    // decmpfs type 16 (LZ4), which iOS 27 writes and the 26.4 kernel cannot open.
+    static let cloud272 = "https://updates.cdn-apple.com/private-cloud-compute/b89f64746b914cd641d7d6906c21fbd3a1e932953d7e09ac583c643503bb4056"
 
     /// cloudOS releases with only the research board (vresearch101ap). A VM on one
     /// of them runs its own release's kernel, rebuilt with the vphone600 kexts
@@ -168,10 +174,23 @@ public enum VPhoneFirmwareCatalog {
         ("26.5", .init(name: "cloudOS 26.5 (23F75)", url: "https://updates.cdn-apple.com/private-cloud-compute/602f1132456a1323ac145ea13828c3ca72845259b50f99af1cef8329d5e25748")),
         ("26.6", .init(name: "cloudOS 26.6 (23G71)", url: "https://updates.cdn-apple.com/private-cloud-compute/bdad1f912196b6c5fe9342e0bdee8768c7f5bb366cb0dde007f5c28c5d148042")),
         ("26.7", .init(name: "cloudOS 26.7 (23H20)", url: "https://updates.cdn-apple.com/private-cloud-compute/46960a4703ec9b2a81df524d639ea9fe55b30e04f6cf7e21518c2049659509a7")),
+        // The 27.2 seed (24B115); its research board kernel is built with the macOS 27 toolchain.
+        ("27.2", .init(name: "cloudOS 27.2 (24B115)", url: cloud272)),
     ]
 
-    /// The research board cloudOS of an iOS release's own major and minor version.
+    /// The newest research board cloudOS an iPhone of this release can run on:
+    /// of the release's major version, and not newer than the release.
     public static func researchBoardCloudOS(forVersion version: String) -> VPhoneCloudOSOption? {
+        researchBoardCloudOS.last { candidate in
+            guard let major = candidate.version.split(separator: ".").first,
+                  major == version.split(separator: ".").first
+            else { return false }
+            return VPhoneFirmwareIndex.compareVersions(candidate.version, version) != .orderedDescending
+        }?.option
+    }
+
+    /// The research board cloudOS of a release's own major and minor version.
+    static func researchBoardCloudOS(exactVersion version: String) -> VPhoneCloudOSOption? {
         let release = version.split(separator: ".").prefix(2).joined(separator: ".")
         return researchBoardCloudOS.first { $0.version == release }?.option
     }
@@ -204,8 +223,12 @@ public enum VPhoneFirmwareCatalog {
         .init(iosName: "iOS 27 beta 7", iosURL: "https://updates.cdn-apple.com/2026SpringSeed/ad5a4f9d-f005-466b-bbcf-3b466040074b/iPhone17,3_27.0_24A5424a_Restore.ipsw", cloudosName: "cloudOS 26.4", cloudosURL: cloud264),
         .init(iosName: "iOS 27 beta 8", iosURL: "https://updates.cdn-apple.com/2026SpringSeed/2d03d580-843b-4b2a-b09d-976b31c10744/iPhone17,3_27.0_24A5430a_Restore.ipsw", cloudosName: "cloudOS 26.4", cloudosURL: cloud264),
         .init(iosName: "iOS 27.0 RC", iosURL: "https://updates.cdn-apple.com/2026FallFCS/2d0cd01d-b4f9-4a20-a1e8-f3be54570da7/iPhone17,3_27.0_24A435_Restore.ipsw", cloudosName: "cloudOS 26.4", cloudosURL: cloud264),
-        .init(iosName: "iOS 27.0", iosURL: "https://updates.cdn-apple.com/2026FallFCS/5130b3f9-3b4e-469a-b60e-93f6b310cdd9/iPhone17,3_27.0_24A437_Restore.ipsw", cloudosName: "cloudOS 26.4", cloudosURL: cloud264),
-        .init(iosName: "iOS 27.0.1", iosURL: "https://updates.cdn-apple.com/2026FallFCS/38dca0ee-bb5d-4132-ad13-62d57bcd6d32/iPhone17,3_27.0.1_24A446_Restore.ipsw", cloudosName: "cloudOS 26.4", cloudosURL: cloud264),
+        .init(iosName: "iOS 27.0", iosURL: "https://updates.cdn-apple.com/2026FallFCS/5130b3f9-3b4e-469a-b60e-93f6b310cdd9/iPhone17,3_27.0_24A437_Restore.ipsw", cloudosName: "cloudOS 27.2 (24B115)", cloudosURL: cloud272),
+        .init(iosName: "iOS 27.0.1", iosURL: "https://updates.cdn-apple.com/2026FallFCS/38dca0ee-bb5d-4132-ad13-62d57bcd6d32/iPhone17,3_27.0.1_24A446_Restore.ipsw", cloudosName: "cloudOS 27.2 (24B115)", cloudosURL: cloud272),
+        .init(iosName: "iOS 27.2", iosURL: "https://updates.cdn-apple.com/2026FallFCS/c6c0afa0-c002-45b9-ad4c-d2db3bfa30ac/iPhone17,3_27.2_24B119_Restore.ipsw", cloudosName: "cloudOS 27.2 (24B115)", cloudosURL: cloud272),
+        .init(iosName: "iOS 27.2.1", iosURL: "https://updates.cdn-apple.com/2026FallFCS/f1cb4dfc-33bd-4c76-a4b2-c97b22339085/iPhone17,3_27.2.1_24B156_Restore.ipsw", cloudosName: "cloudOS 27.2 (24B115)", cloudosURL: cloud272),
+        .init(iosName: "iOS 27.3", iosURL: "https://updates.cdn-apple.com/2026FallFCS/acc62a83-efe5-4042-ab8d-3a4d8bb051f3/iPhone17,3_27.3_24C69_Restore.ipsw", cloudosName: "cloudOS 27.2 (24B115)", cloudosURL: cloud272),
+        .init(iosName: "iOS 27.3.1", iosURL: "https://updates.cdn-apple.com/2026FallFCS/f39d41c2-0a48-433b-9ff1-03f92aac808d/iPhone17,3_27.3.1_24C101_Restore.ipsw", cloudosName: "cloudOS 27.2 (24B115)", cloudosURL: cloud272),
     ]
 
     /// iOS releases of the iPhones other than the iPhone17,3, one entry per
@@ -232,6 +255,10 @@ public enum VPhoneFirmwareCatalog {
             ("26.6.2", "https://updates.cdn-apple.com/2026SummerFCS/87a2b7df-6a1a-4c43-baa9-9b2315095b3f/iPhone17,1_26.6.2_23G90_Restore.ipsw"),
             ("27.0", "https://updates.cdn-apple.com/2026FallFCS/16584c22-bd85-424c-a45d-5aa78098db98/iPhone17,1_27.0_24A437_Restore.ipsw"),
             ("27.0.1", "https://updates.cdn-apple.com/2026FallFCS/59ffd938-75b6-41e5-af04-f4295ee8aeb3/iPhone17,1_27.0.1_24A446_Restore.ipsw"),
+            ("27.2", "https://updates.cdn-apple.com/2026FallFCS/ba681148-cc53-467c-bff5-dbcb03cb03bc/iPhone17,1_27.2_24B119_Restore.ipsw"),
+            ("27.2.1", "https://updates.cdn-apple.com/2026FallFCS/a75ca3b6-83d4-440d-99fc-99ecb7406750/iPhone17,1_27.2.1_24B156_Restore.ipsw"),
+            ("27.3", "https://updates.cdn-apple.com/2026FallFCS/d553beb6-b169-4e47-b075-3dddaefe381c/iPhone17,1_27.3_24C69_Restore.ipsw"),
+            ("27.3.1", "https://updates.cdn-apple.com/2026FallFCS/b43ae717-54e3-486d-a78d-82580daef75d/iPhone17,1_27.3.1_24C101_Restore.ipsw"),
         ]),
         // iPhone 16 Pro Max
         (devices: ["iPhone17,2"], releases: [
@@ -252,6 +279,10 @@ public enum VPhoneFirmwareCatalog {
             ("26.6.2", "https://updates.cdn-apple.com/2026SummerFCS/a1dbd14a-9e9d-49b3-9af6-02286d68883f/iPhone17,2_26.6.2_23G90_Restore.ipsw"),
             ("27.0", "https://updates.cdn-apple.com/2026FallFCS/2f4f3b1f-a7cd-4c38-ae94-2ebd11a76253/iPhone17,2_27.0_24A437_Restore.ipsw"),
             ("27.0.1", "https://updates.cdn-apple.com/2026FallFCS/3741bcd4-e0a6-43a7-bac1-74f363efb9ab/iPhone17,2_27.0.1_24A446_Restore.ipsw"),
+            ("27.2", "https://updates.cdn-apple.com/2026FallFCS/3a256522-d649-403a-8ec5-b6fbcb940cbe/iPhone17,2_27.2_24B119_Restore.ipsw"),
+            ("27.2.1", "https://updates.cdn-apple.com/2026FallFCS/174fcce0-6d12-4bae-a2c3-9fd2e13d6dff/iPhone17,2_27.2.1_24B156_Restore.ipsw"),
+            ("27.3", "https://updates.cdn-apple.com/2026FallFCS/30f10ee0-19a8-4952-a448-70cdcf06f1ca/iPhone17,2_27.3_24C69_Restore.ipsw"),
+            ("27.3.1", "https://updates.cdn-apple.com/2026FallFCS/34152b8c-c46a-4cf6-92ba-4249269428d5/iPhone17,2_27.3.1_24C101_Restore.ipsw"),
         ]),
         // iPhone 16 Plus
         (devices: ["iPhone17,4"], releases: [
@@ -272,6 +303,10 @@ public enum VPhoneFirmwareCatalog {
             ("26.6.2", "https://updates.cdn-apple.com/2026SummerFCS/911faed2-7d37-4532-8a4a-bd60530e1b11/iPhone17,4_26.6.2_23G90_Restore.ipsw"),
             ("27.0", "https://updates.cdn-apple.com/2026FallFCS/601712cb-7aa9-4914-b421-91d45da959e6/iPhone17,4_27.0_24A437_Restore.ipsw"),
             ("27.0.1", "https://updates.cdn-apple.com/2026FallFCS/ff004e4f-0c2c-489a-b3c2-42b07bb962bc/iPhone17,4_27.0.1_24A446_Restore.ipsw"),
+            ("27.2", "https://updates.cdn-apple.com/2026FallFCS/690caa55-74ed-47aa-b017-cb3a692bf20d/iPhone17,4_27.2_24B119_Restore.ipsw"),
+            ("27.2.1", "https://updates.cdn-apple.com/2026FallFCS/16086188-f4d1-4f35-ad68-658912567bb3/iPhone17,4_27.2.1_24B156_Restore.ipsw"),
+            ("27.3", "https://updates.cdn-apple.com/2026FallFCS/b5f3dd41-fdaa-4b78-874b-43cdf2675f6f/iPhone17,4_27.3_24C69_Restore.ipsw"),
+            ("27.3.1", "https://updates.cdn-apple.com/2026FallFCS/e52a7690-2acb-4fee-81d2-5ec047625ace/iPhone17,4_27.3.1_24C101_Restore.ipsw"),
         ]),
         // iPhone 16e
         (devices: ["iPhone17,5"], releases: [
@@ -292,6 +327,10 @@ public enum VPhoneFirmwareCatalog {
             ("26.6.2", "https://updates.cdn-apple.com/2026SummerFCS/19c41505-0ca3-4039-8594-b8169550b4c6/iPhone17,5_26.6.2_23G90_Restore.ipsw"),
             ("27.0", "https://updates.cdn-apple.com/2026FallFCS/d79065c6-1467-4207-b204-4c8f9d080aa1/iPhone17,5_27.0_24A437_Restore.ipsw"),
             ("27.0.1", "https://updates.cdn-apple.com/2026FallFCS/096468f2-4871-44bd-bcba-5b661400d70b/iPhone17,5_27.0.1_24A446_Restore.ipsw"),
+            ("27.2", "https://updates.cdn-apple.com/2026FallFCS/a31d2089-6410-4063-81a3-1f7f3f53277e/iPhone17,5_27.2_24B119_Restore.ipsw"),
+            ("27.2.1", "https://updates.cdn-apple.com/2026FallFCS/df2c0b32-ff11-47da-82f5-6cfa1f893c92/iPhone17,5_27.2.1_24B156_Restore.ipsw"),
+            ("27.3", "https://updates.cdn-apple.com/2026FallFCS/ce0e4a8e-c7f5-4ef5-832c-7315e74893ae/iPhone17,5_27.3_24C69_Restore.ipsw"),
+            ("27.3.1", "https://updates.cdn-apple.com/2026FallFCS/4d85fc99-a264-4229-ab58-1cd6a05885e1/iPhone17,5_27.3.1_24C101_Restore.ipsw"),
         ]),
         // iPhone 17 Pro
         (devices: ["iPhone18,1"], releases: [
@@ -313,6 +352,10 @@ public enum VPhoneFirmwareCatalog {
             ("26.6.2", "https://updates.cdn-apple.com/2026SummerFCS/f768ecdf-e037-44e6-bfa6-949b6d127c4f/iPhone18,1_26.6.2_23G90_Restore.ipsw"),
             ("27.0", "https://updates.cdn-apple.com/2026FallFCS/e4bd9396-e611-4d22-b29a-0ed802448015/iPhone18,1_27.0_24A437_Restore.ipsw"),
             ("27.0.1", "https://updates.cdn-apple.com/2026FallFCS/8451c50e-8b6f-4f5c-94c2-81469528464e/iPhone18,1_27.0.1_24A446_Restore.ipsw"),
+            ("27.2", "https://updates.cdn-apple.com/2026FallFCS/f7e03864-9d1c-4854-8f15-440ee15f9114/iPhone18,1_27.2_24B119_Restore.ipsw"),
+            ("27.2.1", "https://updates.cdn-apple.com/2026FallFCS/3940ea4c-2d34-40fb-8b5e-1cce1534a75b/iPhone18,1_27.2.1_24B156_Restore.ipsw"),
+            ("27.3", "https://updates.cdn-apple.com/2026FallFCS/fb00106d-b483-4b52-94be-7716af3d1830/iPhone18,1_27.3_24C69_Restore.ipsw"),
+            ("27.3.1", "https://updates.cdn-apple.com/2026FallFCS/e4b880bf-ecef-4862-8575-d5845b979bdd/iPhone18,1_27.3.1_24C101_Restore.ipsw"),
         ]),
         // iPhone 17 Pro Max
         (devices: ["iPhone18,2"], releases: [
@@ -334,6 +377,10 @@ public enum VPhoneFirmwareCatalog {
             ("26.6.2", "https://updates.cdn-apple.com/2026SummerFCS/1a337b3d-ffd8-424a-abc4-092b64d551ab/iPhone18,2_26.6.2_23G90_Restore.ipsw"),
             ("27.0", "https://updates.cdn-apple.com/2026FallFCS/8d2fc0d7-5c81-4712-ac4e-c4a88de4cef7/iPhone18,2_27.0_24A437_Restore.ipsw"),
             ("27.0.1", "https://updates.cdn-apple.com/2026FallFCS/3b7299da-a6a5-4bf6-82db-cd37f8c2d160/iPhone18,2_27.0.1_24A446_Restore.ipsw"),
+            ("27.2", "https://updates.cdn-apple.com/2026FallFCS/82995481-b196-4d33-bd11-97788acc1d53/iPhone18,2_27.2_24B119_Restore.ipsw"),
+            ("27.2.1", "https://updates.cdn-apple.com/2026FallFCS/5cf23110-0e1e-4f62-aef3-746ff41c71f4/iPhone18,2_27.2.1_24B156_Restore.ipsw"),
+            ("27.3", "https://updates.cdn-apple.com/2026FallFCS/3ec21fa9-1dfa-4f6b-be41-f33b7b00321f/iPhone18,2_27.3_24C69_Restore.ipsw"),
+            ("27.3.1", "https://updates.cdn-apple.com/2026FallFCS/a6b8f086-1ecb-4aae-b9ba-1bfd83021c24/iPhone18,2_27.3.1_24C101_Restore.ipsw"),
         ]),
         // iPhone 17
         (devices: ["iPhone18,3"], releases: [
@@ -355,6 +402,10 @@ public enum VPhoneFirmwareCatalog {
             ("26.6.2", "https://updates.cdn-apple.com/2026SummerFCS/c2f9fa07-0acc-4038-99f4-d7a4b1ac9c06/iPhone18,3_26.6.2_23G90_Restore.ipsw"),
             ("27.0", "https://updates.cdn-apple.com/2026FallFCS/b18c9502-c21d-4555-9bf7-21f3a238e6d7/iPhone18,3_27.0_24A437_Restore.ipsw"),
             ("27.0.1", "https://updates.cdn-apple.com/2026FallFCS/052dd27b-a831-4746-b00a-2e6a7f5a5586/iPhone18,3_27.0.1_24A446_Restore.ipsw"),
+            ("27.2", "https://updates.cdn-apple.com/2026FallFCS/fd6e15e5-2710-4a00-821d-215fdcf1af95/iPhone18,3_27.2_24B119_Restore.ipsw"),
+            ("27.2.1", "https://updates.cdn-apple.com/2026FallFCS/8b4addc4-3c52-43c0-99fa-7c1ea20f7225/iPhone18,3_27.2.1_24B156_Restore.ipsw"),
+            ("27.3", "https://updates.cdn-apple.com/2026FallFCS/21a8394e-cddd-4902-986e-528f4bd77ddd/iPhone18,3_27.3_24C69_Restore.ipsw"),
+            ("27.3.1", "https://updates.cdn-apple.com/2026FallFCS/c67def31-5fa6-4fab-b4e5-b5f0d9d5df9b/iPhone18,3_27.3.1_24C101_Restore.ipsw"),
         ]),
         // iPhone Air
         (devices: ["iPhone18,4"], releases: [
@@ -376,6 +427,10 @@ public enum VPhoneFirmwareCatalog {
             ("26.6.2", "https://updates.cdn-apple.com/2026SummerFCS/c459f07a-97b9-4057-ab6d-8241040687d9/iPhone18,4_26.6.2_23G90_Restore.ipsw"),
             ("27.0", "https://updates.cdn-apple.com/2026FallFCS/fdb27442-4a14-48d1-bf30-574a47241a3f/iPhone18,4_27.0_24A437_Restore.ipsw"),
             ("27.0.1", "https://updates.cdn-apple.com/2026FallFCS/91255a6b-fab1-4e33-a38a-6de41a2bb61c/iPhone18,4_27.0.1_24A446_Restore.ipsw"),
+            ("27.2", "https://updates.cdn-apple.com/2026FallFCS/9d7e9bfa-4de2-4654-8f87-c63c26c7cf03/iPhone18,4_27.2_24B119_Restore.ipsw"),
+            ("27.2.1", "https://updates.cdn-apple.com/2026FallFCS/63c5826a-4cda-45d6-8e80-cd6035a3d6d2/iPhone18,4_27.2.1_24B156_Restore.ipsw"),
+            ("27.3", "https://updates.cdn-apple.com/2026FallFCS/113e34ff-0b3a-4fca-a926-902eba8a2c39/iPhone18,4_27.3_24C69_Restore.ipsw"),
+            ("27.3.1", "https://updates.cdn-apple.com/2026FallFCS/c9d8b080-4776-468f-b995-e6e109c7c210/iPhone18,4_27.3.1_24C101_Restore.ipsw"),
         ]),
         // iPhone 17e
         (devices: ["iPhone18,5"], releases: [
@@ -391,14 +446,25 @@ public enum VPhoneFirmwareCatalog {
             ("26.6.2", "https://updates.cdn-apple.com/2026SummerFCS/543c77da-97fc-4e4e-b2e2-942b8d34c723/iPhone18,5_26.6.2_23G90_Restore.ipsw"),
             ("27.0", "https://updates.cdn-apple.com/2026FallFCS/dff48a54-47d4-4a76-909e-21ac46b95468/iPhone18,5_27.0_24A437_Restore.ipsw"),
             ("27.0.1", "https://updates.cdn-apple.com/2026FallFCS/dad095d6-083a-4ff2-a2be-29503e316461/iPhone18,5_27.0.1_24A446_Restore.ipsw"),
+            ("27.2", "https://updates.cdn-apple.com/2026FallFCS/8864e09a-978e-418a-8924-1ebd914df39b/iPhone18,5_27.2_24B119_Restore.ipsw"),
+            ("27.2.1", "https://updates.cdn-apple.com/2026FallFCS/02748097-576c-446e-85fc-dca0b3d4a482/iPhone18,5_27.2.1_24B156_Restore.ipsw"),
+            ("27.3", "https://updates.cdn-apple.com/2026FallFCS/04aca821-29e7-44a0-86b5-90c383413910/iPhone18,5_27.3_24C69_Restore.ipsw"),
+            ("27.3.1", "https://updates.cdn-apple.com/2026FallFCS/5d179e4c-1980-4930-96ae-95b19db4db59/iPhone18,5_27.3.1_24C101_Restore.ipsw"),
         ]),
         (devices: ["iPhone19,2"], releases: [
             ("27.0.1", "https://updates.cdn-apple.com/2026FallFCS/8cd333d4-1025-4e89-99a2-1373d2b5bfcb/iPhone19,2_27.0.1_24A446_Restore.ipsw"),
+            ("27.2", "https://updates.cdn-apple.com/2026FallFCS/fdde63b6-6de4-4199-a5d4-7ba4e46b758e/iPhone19,2,iPhone19,3,iPhone19,7_27.2_24B119_Restore.ipsw"),
+            ("27.2.1", "https://updates.cdn-apple.com/2026FallFCS/72981b11-802f-4be1-8345-01eecd9908fe/iPhone19,2,iPhone19,3,iPhone19,7_27.2.1_24B156_Restore.ipsw"),
+            ("27.3", "https://updates.cdn-apple.com/2026FallFCS/4c230496-5bab-4de7-ba87-8c403bec5394/iPhone19,2,iPhone19,3,iPhone19,7_27.3_24C69_Restore.ipsw"),
+            ("27.3.1", "https://updates.cdn-apple.com/2026FallFCS/0c005b40-e91c-4d78-a2d3-0f4a00b8c40e/iPhone19,2,iPhone19,3,iPhone19,7_27.3.1_24C101_Restore.ipsw"),
         ]),
         // Initial single-display bring-up; see Research/Guest/iphone_duo_bringup.md.
         (devices: ["iPhone19,4"], releases: [
             ("27.1", "https://updates.cdn-apple.com/2026FallFCS/3f41a447-d8a6-48ae-83ae-056a64f57fd4/iPhone19,4_27.1_24A94425_Restore.ipsw"),
             ("27.2", "https://updates.cdn-apple.com/2026FallFCS/8d0335dc-f553-4d16-b07b-28951fde8f9e/iPhone19,4_27.2_24B91020_Restore.ipsw"),
+            ("27.2.1", "https://updates.cdn-apple.com/2026FallFCS/a553d457-a2b6-4b9d-86f9-2f9d67631fd6/iPhone19,4_27.2.1_24B91034_Restore.ipsw"),
+            ("27.3", "https://updates.cdn-apple.com/2026FallFCS/93115af1-9373-4350-9831-bb3913739d1a/iPhone19,4_27.3_24C69_Restore.ipsw"),
+            ("27.3.1", "https://updates.cdn-apple.com/2026FallFCS/846e696e-ebd5-4bd7-8099-b33c9361b3a7/iPhone19,4_27.3.1_24C101_Restore.ipsw"),
         ]),
     ]
 
@@ -426,6 +492,10 @@ public enum VPhoneFirmwareCatalog {
             ("26.6.2", "https://updates.cdn-apple.com/2026SummerFCS/cf7db64d-5866-4bf2-bfff-50a32f58bec3/iPad16,1,iPad16,2_26.6.2_23G90_Restore.ipsw"),
             ("27.0", "https://updates.cdn-apple.com/2026FallFCS/e81c639f-1417-45aa-8a75-6f262083fe37/iPad16,1,iPad16,2_27.0_24A437_Restore.ipsw"),
             ("27.0.1", "https://updates.cdn-apple.com/2026FallFCS/46399de6-53d0-47ec-baea-c203630bcee9/iPad16,1,iPad16,2_27.0.1_24A446_Restore.ipsw"),
+            ("27.2", "https://updates.cdn-apple.com/2026FallFCS/5312c473-c055-431a-a4cb-0d64aebe0413/iPad16,1,iPad16,2_27.2_24B119_Restore.ipsw"),
+            ("27.2.1", "https://updates.cdn-apple.com/2026FallFCS/e363693d-d615-4fe6-a005-e509682fcb57/iPad16,1,iPad16,2_27.2.1_24B156_Restore.ipsw"),
+            ("27.3", "https://updates.cdn-apple.com/2026FallFCS/2bd5ee37-05de-412b-b40e-1faaac6a844b/iPad16,1,iPad16,2_27.3_24C69_Restore.ipsw"),
+            ("27.3.1", "https://updates.cdn-apple.com/2026FallFCS/15e5296f-b8cf-4dc0-8039-a9fa1d58aecb/iPad16,1,iPad16,2_27.3.1_24C101_Restore.ipsw"),
         ]),
         // iPad (A16)
         (devices: ["iPad15,7"], releases: [
@@ -446,6 +516,10 @@ public enum VPhoneFirmwareCatalog {
             ("26.6.2", "https://updates.cdn-apple.com/2026SummerFCS/ac34b338-5954-4440-acd7-eb623372b116/iPad15,7_26.6.2_23G90_Restore.ipsw"),
             ("27.0", "https://updates.cdn-apple.com/2026FallFCS/cbdb3e7c-6078-4116-81f5-9ca857711975/iPad15,7_27.0_24A437_Restore.ipsw"),
             ("27.0.1", "https://updates.cdn-apple.com/2026FallFCS/224ac70a-6dd1-4fd4-8d3a-45f3c4026600/iPad15,7_27.0.1_24A446_Restore.ipsw"),
+            ("27.2", "https://updates.cdn-apple.com/2026FallFCS/14528a7a-accd-49ef-9931-44bb85432620/iPad15,7_27.2_24B119_Restore.ipsw"),
+            ("27.2.1", "https://updates.cdn-apple.com/2026FallFCS/49305b30-c9f6-4d83-a1b9-724588b89304/iPad15,7_27.2.1_24B156_Restore.ipsw"),
+            ("27.3", "https://updates.cdn-apple.com/2026FallFCS/c55ce6d3-1823-4fcb-8d51-0828c1fa6137/iPad15,7_27.3_24C69_Restore.ipsw"),
+            ("27.3.1", "https://updates.cdn-apple.com/2026FallFCS/03c6d87f-9fc3-4508-9da8-5743795ebbf3/iPad15,7_27.3.1_24C101_Restore.ipsw"),
         ]),
         // iPad Air (M3), 11- and 13-inch
         (devices: ["iPad15,3", "iPad15,5"], releases: [
@@ -466,6 +540,10 @@ public enum VPhoneFirmwareCatalog {
             ("26.6.2", "https://updates.cdn-apple.com/2026SummerFCS/3ddb0f1f-46ed-48f4-aaad-9837e83144fa/iPad15,3,iPad15,4,iPad15,5,iPad15,6_26.6.2_23G90_Restore.ipsw"),
             ("27.0", "https://updates.cdn-apple.com/2026FallFCS/0b0970ac-f84c-4323-82ab-f153c69c89b7/iPad15,3,iPad15,4,iPad15,5,iPad15,6_27.0_24A437_Restore.ipsw"),
             ("27.0.1", "https://updates.cdn-apple.com/2026FallFCS/7cabbf62-92ba-48e9-afaa-d8ec39313fa8/iPad15,3,iPad15,4,iPad15,5,iPad15,6_27.0.1_24A446_Restore.ipsw"),
+            ("27.2", "https://updates.cdn-apple.com/2026FallFCS/e9922d41-a093-496f-86f4-b73e161b1c2b/iPad15,3,iPad15,4,iPad15,5,iPad15,6_27.2_24B119_Restore.ipsw"),
+            ("27.2.1", "https://updates.cdn-apple.com/2026FallFCS/73418b55-432c-4183-a4e2-0b29873c88f8/iPad15,3,iPad15,4,iPad15,5,iPad15,6_27.2.1_24B156_Restore.ipsw"),
+            ("27.3", "https://updates.cdn-apple.com/2026FallFCS/b31b0df4-c19f-425f-8d93-7c5539c2d870/iPad15,3,iPad15,4,iPad15,5,iPad15,6_27.3_24C69_Restore.ipsw"),
+            ("27.3.1", "https://updates.cdn-apple.com/2026FallFCS/4d19ddf6-221e-40c7-a7bb-5c75adf7d37d/iPad15,3,iPad15,4,iPad15,5,iPad15,6_27.3.1_24C101_Restore.ipsw"),
         ]),
         // iPad Pro (M4), 11- and 13-inch
         (devices: ["iPad16,3", "iPad16,5"], releases: [
@@ -486,6 +564,10 @@ public enum VPhoneFirmwareCatalog {
             ("26.6.2", "https://updates.cdn-apple.com/2026SummerFCS/9f44484a-c9ac-4a85-8240-435894b1464f/iPad_Pro_M4_26.6.2_23G90_Restore.ipsw"),
             ("27.0", "https://updates.cdn-apple.com/2026FallFCS/459900f0-887c-4dee-a819-3395e7bf67b5/iPad_Pro_M4_27.0_24A437_Restore.ipsw"),
             ("27.0.1", "https://updates.cdn-apple.com/2026FallFCS/7532c1a2-9d94-419d-ad88-bd0e3a0e2bbc/iPad_Pro_M4_27.0.1_24A446_Restore.ipsw"),
+            ("27.2", "https://updates.cdn-apple.com/2026FallFCS/b6694d59-2d1a-41ab-99bd-5acfb5e4ba8c/iPad_Pro_M4_27.2_24B119_Restore.ipsw"),
+            ("27.2.1", "https://updates.cdn-apple.com/2026FallFCS/5b69d25c-7aa6-4d1a-8348-573b5d045d66/iPad_Pro_M4_27.2.1_24B156_Restore.ipsw"),
+            ("27.3", "https://updates.cdn-apple.com/2026FallFCS/11ea00fa-52bc-499e-b5b0-48c484653b29/iPad_Pro_M4_27.3_24C69_Restore.ipsw"),
+            ("27.3.1", "https://updates.cdn-apple.com/2026FallFCS/01572dd4-ced3-4145-8d4b-4d6dd638a7b2/iPad_Pro_M4_27.3.1_24C101_Restore.ipsw"),
         ]),
         // iPad Pro (M5), 11- and 13-inch
         (devices: ["iPad17,1", "iPad17,3"], releases: [
@@ -505,15 +587,23 @@ public enum VPhoneFirmwareCatalog {
             ("26.6.2", "https://updates.cdn-apple.com/2026SummerFCS/c92fa0b5-4f21-4e74-8980-2926c7320a78/iPad17,1,iPad17,2,iPad17,3,iPad17,4_26.6.2_23G90_Restore.ipsw"),
             ("27.0", "https://updates.cdn-apple.com/2026FallFCS/3d6d90ea-e942-4a86-834f-939769d6e3f4/iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.0_24A437_Restore.ipsw"),
             ("27.0.1", "https://updates.cdn-apple.com/2026FallFCS/6074e110-d48d-40c2-b0e8-b611520941a3/iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.0.1_24A446_Restore.ipsw"),
+            ("27.2", "https://updates.cdn-apple.com/2026FallFCS/b79b2e3c-6409-4d03-a01c-01b2a07cbabb/iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.2_24B119_Restore.ipsw"),
+            ("27.2.1", "https://updates.cdn-apple.com/2026FallFCS/02c18e38-cadb-4d4e-a754-96c00d73e8eb/iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.2.1_24B156_Restore.ipsw"),
+            ("27.3", "https://updates.cdn-apple.com/2026FallFCS/7013b3fc-0abe-4048-b4be-ff9fa0b29a6f/iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.3_24C69_Restore.ipsw"),
+            ("27.3.1", "https://updates.cdn-apple.com/2026FallFCS/88ef775c-4a51-4f74-aef8-3ee37a572f50/iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.3.1_24C101_Restore.ipsw"),
         ]),
     ]
 
-    /// tvOS releases of the Apple TV HD, one entry per IPSW, oldest first. Only
-    /// builds that have booted on the 26.4 kernel are listed; tvOS 27 dropped
-    /// the device, and no later Apple TV ships an IPSW.
+    /// Native tvOS restore images. The HD also supplies the restore base
+    /// for Apple TV 4K and HomeView 27.2 OTAs.
     static let tvReleases: [(devices: [String], releases: [(version: String, url: String)])] = [
         (devices: ["AppleTV5,3"], releases: [
             ("26.6", "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-67287/F525C1FF-B49B-40AB-A5F4-A6F4A4847407/AppleTV5,3_26.6_23L773_Restore.ipsw"),
+            ("26.6.1", "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/142-23175/686B5890-EE38-4DFD-9A0D-6848A994D337/AppleTV5,3_26.6.1_23L781_Restore.ipsw"),
+        ]),
+        (devices: ["HomeAccessory17,1", "HomeAccessory17,2"], releases: [
+            ("27.3", "https://updates.cdn-apple.com/2026FallFCS/3f1c29a3-3ef4-4b35-b4fd-c3db59a4fe11/HomeAccessory17,1,HomeAccessory17,2_27.3_24V669_Restore.ipsw"),
+            ("27.3.1", "https://updates.cdn-apple.com/2026FallFCS/139a9ff9-719c-46d2-a193-1d8fcbca0154/HomeAccessory17,1,HomeAccessory17,2_27.3.1_24V690_Restore.ipsw"),
         ]),
     ]
 
@@ -526,15 +616,23 @@ public enum VPhoneFirmwareCatalog {
         (devices: ["AudioAccessory5,1"], releases: [
             ("26.5", "https://updates.cdn-apple.com/2026SpringFCS/fullrestores/122-40034/C2B2422A-6010-46B6-AF80-6D766EABA8D2/AudioAccessory5,1_26.5_23L471_Restore.ipsw"),
             ("27.0", "https://updates.cdn-apple.com/2026SFallFCS/a595a3b2-2c42-470a-9417-a705aaafa05c/AudioAccessory5,1_27.0_24J361_Restore.ipsw"),
+            ("27.2", "https://updates.cdn-apple.com/2026FallFCS/4ee5d3c9-158b-4ad9-95b4-6cfa9ac0f0d4/AudioAccessory5,1_27.2_24K122_Restore.ipsw"),
+            ("27.2.1", "https://updates.cdn-apple.com/2026FallFCS/f952d664-d8fd-46e3-894e-64dbdc4c01f3/AudioAccessory5,1_27.2.1_24K157_Restore.ipsw"),
+            ("27.3", "https://updates.cdn-apple.com/2026FallFCS/69f3f151-17b6-422f-8dd1-fbe06d6e2fec/AudioAccessory5,1_27.3_24K312_Restore.ipsw"),
+            ("27.3.1", "https://updates.cdn-apple.com/2026FallFCS/eb50197b-56cd-4e43-a703-ca0a70c675f0/AudioAccessory5,1_27.3.1_24K330_Restore.ipsw"),
         ]),
     ]
 
     /// Apple Watch releases. The watch boots the research board kernel of the
-    /// cloudOS its kernelcache recipe is for, rebuilt with the watchOS kexts:
-    /// 26.4 (23E244) for watchOS 26.4.
+    /// newest cloudOS with a watch kernelcache recipe, rebuilt with the watchOS
+    /// kexts of the release the recipe was made for.
     static let watchReleases: [(devices: [String], releases: [(version: String, url: String)])] = [
         (devices: ["Watch7,18"], releases: [
             ("26.4", "https://updates.cdn-apple.com/2026SpringFCS/fullrestores/122-09130/486B2E2B-DEDB-4DCF-80F0-7A84ED51B074/Watch7,18_26.4_23T240_Restore.ipsw"),
+            ("27.2", "https://updates.cdn-apple.com/2026FallFCS/fullrestores/122-72904/D5EBE9D5-1530-43AD-AB84-9945467E37B0/Watch7,18_27.2_24S116_Restore.ipsw"),
+            ("27.2.1", "https://updates.cdn-apple.com/2026FallFCS/fullrestores/142-53760/62EBB6DB-3881-4672-8906-9D2FC1603EFC/Watch7,18_27.2.1_24S132_Restore.ipsw"),
+            ("27.3", "https://updates.cdn-apple.com/2026WinterFCS/fullrestores/142-75126/F2972761-9684-46E4-A121-A10D82562FF5/Watch7,18_27.3_24S310_Restore.ipsw"),
+            ("27.3.1", "https://updates.cdn-apple.com/2026WinterFCS/fullrestores/142-82533/16232868-A4BF-4A1B-9A74-0BF58A7AB05E/Watch7,18_27.3.1_24S320_Restore.ipsw"),
         ]),
     ]
 
@@ -568,8 +666,8 @@ public enum VPhoneFirmwareCatalog {
         }?.cloudOS
     }
 
-    /// Full OTAs of devices without an IPSW, oldest first. Each has a
-    /// `tvReleases` entry of its `baseVersion` for its `restoreBase`. The keys
+    /// Full OTAs, oldest first. Each has an IPSW entry of its
+    /// `baseVersion` for its OTA restore device. The keys
     /// are from AppleDB or the device's Pallas response.
     public static let otaReleases: [VPhoneOTARelease] = [
         // HomeView 27.2 (Pallas, 2026-10-30), staged over the Apple TV HD restore base.
@@ -627,17 +725,26 @@ public enum VPhoneFirmwareCatalog {
             baseVersion: "26.6",
             minimumHostMacOS: 27,
         ),
-        // HomePod's newer software ships as a full ZIP OTA. Keep its own
-        // 27.0 restore IPSW as the base; the OTA supplies only the userland
-        // and board tree, while the boot chain remains cloudOS 26.4.
-        // Its chunks are LZRAVEN, which only macOS 27 unpacks.
+        // Both full OTAs of tvOS 27.3.1 (Pallas, 2026-12-21). Pallas gives the
+        // build as 24K6330 too; the archive is 24K330's.
         .init(
-            productType: "AudioAccessory5,1",
-            version: "27.2",
-            build: "24K120",
-            url: "https://updates.cdn-apple.com/2026FallFCS/b191c01c-8e6e-4b74-8b84-015131f696b8/com_apple_MobileAsset_SoftwareUpdate/861a9e7426795ddb3eac86cd0b089e5bf7939258.zip",
-            size: 3_051_441_612,
-            baseVersion: "27.0",
+            productType: "AppleTV14,1",
+            version: "27.3.1",
+            build: "24K330",
+            url: "https://updates.cdn-apple.com/2026FallFCS/34d43620-5439-480a-b8b6-1b97cd4690f5/com_apple_MobileAsset_SoftwareUpdate/84644fe77a035fdeb2e3631d223cffde200c96a229137a13fcbcfa386e2284ae.aea",
+            size: 4_966_055_936,
+            key: "Hdfz7Hc9KWn0UhFqPiPgyFzCLjqKyt1nr8uGUeeEst0=",
+            baseVersion: "26.6",
+            minimumHostMacOS: VPhoneOTARelease.lzravenMinimumMacOS,
+        ),
+        .init(
+            productType: "AppleTV18,1",
+            version: "27.3.1",
+            build: "24K330",
+            url: "https://updates.cdn-apple.com/2026FallFCS/a5c2315b-d3e7-4cd6-b83f-9dc37a0ef667/com_apple_MobileAsset_SoftwareUpdate/5db4421ee5d1c54ffe210f684391d8d15701b573f42340e01d76805b5a560e0a.aea",
+            size: 5_301_600_256,
+            key: "TXbHdjD3NQ5J5gEIIMzwUTZQ2K66RJsqlm1nRIRiwDE=",
+            baseVersion: "26.6",
             minimumHostMacOS: VPhoneOTARelease.lzravenMinimumMacOS,
         ),
     ]
@@ -665,21 +772,16 @@ public enum VPhoneFirmwareCatalog {
     /// The URL of the base device's IPSW `release` is restored over.
     public static func restoreBaseURL(for release: VPhoneOTARelease) -> String? {
         guard let device = VPhoneGuestDevice.named(release.productType) else { return nil }
-        let base = device.restoreBase ?? device
+        let base = device.otaRestoreBase ?? device
         let releases = (iPhoneReleases + iPadReleases + tvReleases + homePodReleases + watchReleases).first { $0.devices.contains(base.productType) }?.releases
         return releases?.first { $0.version == release.baseVersion }?.url
     }
 
     /// The pairings for one guest device, oldest first: the iPhone17,3 list,
-    /// or another model's releases with the cloudOS an iPhone17,3 of that
-    /// release uses. A cellular iPad gets its Wi-Fi model's; an Apple TV gets
-    /// cloudOS 26.4, the only kernel its TPRO compatibility patch covers; a
-    /// watch, and a HomePod of a release with one, gets the research board
-    /// cloudOS its kernelcache recipe covers, a HomePod otherwise cloudOS 26.4; a
-    /// device without an IPSW gets one per OTA for it, named for the OTA: the
-    /// base's IPSW when the OTA is of the same version, else the OTA itself,
-    /// which `fw prepare` restores over its base's IPSW; an unknown device
-    /// gets none. An OTA a Mac running `hostMacOS` cannot unpack is left out,
+    /// or another model's releases, each with its `recommendedCloudOS`.
+    /// OTA releases are merged with the device's native restores. A same-version
+    /// OTA uses its base IPSW URL and a later one names the OTA itself.
+    /// An OTA a Mac running `hostMacOS` cannot unpack is left out,
     /// so the newest pairing, which a creation without sources takes, is one
     /// this Mac can build.
     public static func pairings(for device: String, hostMacOS: Int = VPhoneOTARelease.hostMacOS) -> [VPhoneFirmwarePairing] {
@@ -696,20 +798,13 @@ public enum VPhoneFirmwareCatalog {
             }
         }
         guard guest.productType != VPhoneGuestDevice.iPhone17_3.productType else { return pairings }
-        let restored = guest.restoreBase ?? guest
         let otas = otaReleases.filter { $0.productType == guest.productType && $0.unpacks(onMacOS: hostMacOS) }
-        var releases = (iPhoneReleases + iPadReleases + tvReleases + homePodReleases + watchReleases).first { $0.devices.contains(restored.productType) }?.releases ?? []
-        if restored != guest {
-            releases = otas.compactMap { ota in
-                guard let base = releases.first(where: { $0.version == ota.baseVersion }) else { return nil }
-                return (version: ota.version, url: ota.version == base.version ? base.url : ota.url)
-            }
-        } else if guest.family == .homePod {
-            releases += otas.compactMap { ota in
-                guard restoreBaseURL(for: ota) != nil else { return nil }
-                return (version: ota.version, url: ota.url)
-            }
+        var releases = (iPhoneReleases + iPadReleases + tvReleases + homePodReleases + watchReleases).first { $0.devices.contains(guest.productType) }?.releases ?? []
+        releases += otas.compactMap { ota in
+            guard let base = restoreBaseURL(for: ota) else { return nil }
+            return (version: ota.version, url: ota.version == ota.baseVersion ? base : ota.url)
         }
+        if !otas.isEmpty { releases.sort { $0.version.compare($1.version, options: .numeric) == .orderedAscending } }
         return releases.map { release in
             let cloudOS = recommendedCloudOS(for: guest.family, version: release.version)
             return VPhoneFirmwarePairing(
@@ -737,8 +832,15 @@ public enum VPhoneFirmwareCatalog {
     static func recommendedCloudOS(for family: VPhoneGuestDevice.Family, version: String) -> VPhoneCloudOSOption {
         switch family {
         case .appleTV, .homeView: VPhoneCloudOSOption(name: "cloudOS 26.4", url: cloud264)
-        case .homePod: researchBoardCloudOS(forVersion: version) ?? VPhoneCloudOSOption(name: "cloudOS 26.4", url: cloud264)
-        case .watch: researchBoardCloudOS(forVersion: version) ?? recommendedCloudOS(forVersion: version)
+        case .homePod:
+            version.split(separator: ".").prefix(2).joined(separator: ".") == "26.5"
+                ? (researchBoardCloudOS(exactVersion: "26.5") ?? VPhoneCloudOSOption(name: "cloudOS 26.4", url: cloud264))
+                : VPhoneCloudOSOption(name: "cloudOS 26.4", url: cloud264)
+        case .watch: researchBoardCloudOS.last { candidate in
+            (candidate.version == "26.4" || candidate.version == "27.2")
+                && candidate.version.split(separator: ".").first == version.split(separator: ".").first
+                && VPhoneFirmwareIndex.compareVersions(candidate.version, version) != .orderedDescending
+        }?.option ?? recommendedCloudOS(forVersion: version)
         case .iPhone, .iPad, .vision: recommendedCloudOS(forVersion: version)
         }
     }

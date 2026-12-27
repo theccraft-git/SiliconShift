@@ -359,9 +359,14 @@ public struct VPhoneCustomFirmwareInstaller {
                 throw ValidationError("These guest patches have not been validated for tvOS. Block them with `fw set-patches` before installation: \(unvalidated.joined(separator: ", "))")
             }
             // Without the swap the base device's userland would boot on this
-            // one, which panics at first boot.
-            if mode == .full, let base = device.restoreBase, !plan.enabledPatches.contains(FirmwareGuestSystemPatchSet.tvOTAUserland) {
-                throw ValidationError("\(device.productType) has no IPSW of its own, and \(FirmwareGuestSystemPatchSet.tvOTAUserland) is not in its patch plan, so the \(base.productType) userland would boot on it. Allow it with `fw set-patches`, then run `fw patch` again.")
+            // one, which panics at first boot. A native HomeView IPSW already
+            // supplied System, so that restore does not need the swap.
+            let tvOTA = FirmwareGuestSystemPatchSet.tvOTAUserland
+            let nativeHomeView = device.family == .homeView && (mode == .full
+                ? guestDevice(of: restore).family == .homeView
+                : !(receiptGuest ?? []).contains(tvOTA))
+            if mode == .full, let base = device.otaRestoreBase, !nativeHomeView, !plan.enabledPatches.contains(tvOTA) {
+                throw ValidationError("Restoring \(device.productType) over \(base.productType) requires \(tvOTA). Allow it with `fw set-patches`, then run `fw patch` again.")
             }
         }
         // Before any disk work, so what it says is not buried under it.
@@ -1486,7 +1491,10 @@ public struct VPhoneCustomFirmwareInstaller {
         if guestDevice.usesTVOS {
             let identifier = guestDevice.family == .homePod
                 ? FirmwareGuestSystemPatchSet.homePodOTAUserland : FirmwareGuestSystemPatchSet.tvOTAUserland
-            if on(identifier) {
+            let nativeHomeView = guestDevice.family == .homeView && (environmentOnly
+                ? !priorGuest.contains(identifier)
+                : guestDevice(of: restore).family == .homeView)
+            if on(identifier), !nativeHomeView {
                 guard let otaUserland else {
                     throw ValidationError("\(identifier) is on, but the VM has no OTAUserland folder with the staged payload chunks.")
                 }

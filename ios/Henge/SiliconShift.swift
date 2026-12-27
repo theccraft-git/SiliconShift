@@ -85,7 +85,7 @@ enum SiliconShift {
     )
 
     /// iPhone Duo (V68AP): the cover panel is 1398×2034 at 460 ppi, 3×.
-    /// The userland is iOS 27.1 or 27.2, patched with the same `standard`
+    /// The userland is iOS 27.1 through 27.3.1, patched with the same `standard`
     /// preset as the iPhone 16. Opening the guest lights the inner display
     /// on that same panel.
     static let iPhoneDuo = SiliconTarget(
