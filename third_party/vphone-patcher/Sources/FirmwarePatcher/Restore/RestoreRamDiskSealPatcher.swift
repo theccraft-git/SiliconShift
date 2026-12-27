@@ -2,6 +2,7 @@
 
 import CryptoKit
 import Foundation
+import VPhoneCoreKit
 import VPhonePatchKit
 
 // MARK: - Shared State
@@ -65,61 +66,16 @@ final class RestoreRamDiskSealPatcher: BufferedPatcher {
         let temporary = FileManager.default.temporaryDirectory
             .appendingPathComponent("vphone-seal-\(UUID().uuidString)", isDirectory: true)
         let image = temporary.appendingPathComponent("RestoreRamDisk.dmg")
-        let mount = temporary.appendingPathComponent("mount", isDirectory: true)
-        try FileManager.default.createDirectory(at: mount, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: temporary) }
         try originalData.write(to: image)
 
-        let attachment = try Self.attach(image: image, at: mount)
-        var attached = true
-        defer {
-            if attached {
-                try? Self.detach(attachment.device)
-            }
-        }
-
-        let executable = attachment.mount.appendingPathComponent(Self.sealVolumePath)
-        guard FileManager.default.fileExists(atPath: executable.path) else {
-            throw PatcherError.fileNotFound("\(component): \(Self.sealVolumePath)")
-        }
-
-        var binary = try Data(contentsOf: executable, options: .mappedIfSafe)
-        let fieldOffset = try Self.locateHashTypeField(in: binary)
-        let oldValue = binary.loadLE(UInt32.self, at: fieldOffset)
-        guard oldValue == Self.sha256Type else {
-            throw PatcherError.patchVerificationFailed(
-                "apfs_sealvolume hash type at 0x\(String(fieldOffset, radix: 16)) is "
-                    + "0x\(String(oldValue, radix: 16)), expected sha256 (1)",
-            )
-        }
-
-        let originalCDHash = try Self.primaryCDHash(of: binary)
-        let replacement = Self.littleEndian(Self.sha3_256_4KType)
-        binary.replaceSubrange(fieldOffset ..< fieldOffset + 4, with: replacement)
-        let rehashes = try CustomFirmwareMachOCodeSignature.reattest(
-            &binary,
-            modifiedOffsets: [fieldOffset],
-        )
-        guard !rehashes.isEmpty else {
-            throw PatcherError.patchVerificationFailed(
-                "apfs_sealvolume hash-type field is outside every SHA-256 CodeDirectory page",
-            )
-        }
-        let patchedCDHash = try Self.primaryCDHash(of: binary)
-        guard patchedCDHash != originalCDHash else {
-            throw PatcherError.patchVerificationFailed("apfs_sealvolume cdhash did not change")
-        }
-
-        // Preserve the inode and mode inside the restore ramdisk.
-        let handle = try FileHandle(forWritingTo: executable)
-        try handle.seek(toOffset: 0)
-        try handle.write(contentsOf: binary)
-        try handle.truncate(atOffset: UInt64(binary.count))
-        try handle.close()
-
-        try Self.detach(attachment.device)
-        attached = false
-        resultData = try Data(contentsOf: image, options: .mappedIfSafe)
+        let patched = try Self.patchSealVolume(in: image, component: component)
+        let fieldOffset = patched.fieldOffset
+        let replacement = patched.replacement
+        let originalCDHash = patched.originalCDHash
+        let patchedCDHash = patched.patchedCDHash
+        resultData = patched.image
         context.originalCDHash = originalCDHash
         context.patchedCDHash = patchedCDHash
 
@@ -337,6 +293,107 @@ final class RestoreRamDiskSealPatcher: BufferedPatcher {
 
     // MARK: Disk Image I/O
 
+    private struct SealVolumePatch {
+        let image: Data
+        let fieldOffset: Int
+        let replacement: Data
+        let originalCDHash: Data
+        let patchedCDHash: Data
+    }
+
+    /// Reads `apfs_sealvolume` out of the restore ramdisk, switches its root-hash
+    /// type, and writes the binary back. macOS mounts the image. iOS has no
+    /// `hdiutil`, so the same file is read and replaced in the APFS container.
+    private static func patchSealVolume(in image: URL, component: String) throws -> SealVolumePatch {
+        #if os(macOS)
+        let mount = image.deletingLastPathComponent().appendingPathComponent("mount", isDirectory: true)
+        try FileManager.default.createDirectory(at: mount, withIntermediateDirectories: true)
+        let attachment = try attach(image: image, at: mount)
+        var attached = true
+        defer {
+            if attached {
+                try? detach(attachment.device)
+            }
+        }
+        let executable = attachment.mount.appendingPathComponent(sealVolumePath)
+        guard FileManager.default.fileExists(atPath: executable.path) else {
+            throw PatcherError.fileNotFound("\(component): \(sealVolumePath)")
+        }
+        var binary = try Data(contentsOf: executable, options: .mappedIfSafe)
+        let patched = try reattestSealVolume(&binary)
+        // Preserve the inode and mode inside the restore ramdisk.
+        let handle = try FileHandle(forWritingTo: executable)
+        try handle.seek(toOffset: 0)
+        try handle.write(contentsOf: binary)
+        try handle.truncate(atOffset: UInt64(binary.count))
+        try handle.close()
+        try detach(attachment.device)
+        attached = false
+        return SealVolumePatch(
+            image: try Data(contentsOf: image, options: .mappedIfSafe),
+            fieldOffset: patched.fieldOffset,
+            replacement: patched.replacement,
+            originalCDHash: patched.originalCDHash,
+            patchedCDHash: patched.patchedCDHash,
+        )
+        #else
+        let disk = try VPhoneAPFSImage(image, writable: true)
+        var volumeName: String?
+        for name in disk.volumeNames {
+            if try disk.volume(named: name).exists(sealVolumePath) {
+                volumeName = name
+                break
+            }
+        }
+        guard let volumeName else {
+            throw PatcherError.fileNotFound("\(component): \(sealVolumePath)")
+        }
+        let volume = try disk.volume(named: volumeName)
+        var binary = try volume.readData(sealVolumePath)
+        let patched = try reattestSealVolume(&binary)
+        try volume.overwriteFile(sealVolumePath, contents: binary)
+        try disk.commit()
+        return SealVolumePatch(
+            image: try Data(contentsOf: image, options: .mappedIfSafe),
+            fieldOffset: patched.fieldOffset,
+            replacement: patched.replacement,
+            originalCDHash: patched.originalCDHash,
+            patchedCDHash: patched.patchedCDHash,
+        )
+        #endif
+    }
+
+    private static func reattestSealVolume(_ binary: inout Data) throws -> (
+        fieldOffset: Int, replacement: Data, originalCDHash: Data, patchedCDHash: Data
+    ) {
+        let fieldOffset = try locateHashTypeField(in: binary)
+        let oldValue = binary.loadLE(UInt32.self, at: fieldOffset)
+        guard oldValue == sha256Type else {
+            throw PatcherError.patchVerificationFailed(
+                "apfs_sealvolume hash type at 0x\(String(fieldOffset, radix: 16)) is "
+                    + "0x\(String(oldValue, radix: 16)), expected sha256 (1)",
+            )
+        }
+        let originalCDHash = try primaryCDHash(of: binary)
+        let replacement = littleEndian(sha3_256_4KType)
+        binary.replaceSubrange(fieldOffset ..< fieldOffset + 4, with: replacement)
+        let rehashes = try CustomFirmwareMachOCodeSignature.reattest(
+            &binary,
+            modifiedOffsets: [fieldOffset],
+        )
+        guard !rehashes.isEmpty else {
+            throw PatcherError.patchVerificationFailed(
+                "apfs_sealvolume hash-type field is outside every SHA-256 CodeDirectory page",
+            )
+        }
+        let patchedCDHash = try primaryCDHash(of: binary)
+        guard patchedCDHash != originalCDHash else {
+            throw PatcherError.patchVerificationFailed("apfs_sealvolume cdhash did not change")
+        }
+        return (fieldOffset, replacement, originalCDHash, patchedCDHash)
+    }
+
+    #if os(macOS)
     private static func attach(image: URL, at mount: URL) throws -> (device: String, mount: URL) {
         let output = try run(
             "/usr/bin/hdiutil",
@@ -376,6 +433,7 @@ final class RestoreRamDiskSealPatcher: BufferedPatcher {
         }
         return output
     }
+    #endif
 }
 
 // MARK: - Restore Trust Cache

@@ -1493,7 +1493,7 @@ public struct VPhoneCustomFirmwareInstaller {
                 ? FirmwareGuestSystemPatchSet.homePodOTAUserland : FirmwareGuestSystemPatchSet.tvOTAUserland
             let nativeHomeView = guestDevice.family == .homeView && (environmentOnly
                 ? !priorGuest.contains(identifier)
-                : guestDevice(of: restore).family == .homeView)
+                : self.guestDevice(of: restore).family == .homeView)
             if on(identifier), !nativeHomeView {
                 guard let otaUserland else {
                     throw ValidationError("\(identifier) is on, but the VM has no OTAUserland folder with the staged payload chunks.")
